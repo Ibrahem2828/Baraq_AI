@@ -33,6 +33,10 @@ _PUBLIC_FAILURE_MESSAGES = {
     "source_project_mismatch": "The selected source is not part of this project.",
     "source_size_mismatch": "The downloaded source size did not match its manifest.",
     "source_too_large": "The source exceeds the AI processing limit.",
+    "source_too_many_pages": "The source has more pages than the AI service can process.",
+    "source_too_long": "The source contains more text than the AI service can process.",
+    "source_too_many_chunks": "The source is too large to be indexed for AI use.",
+    "source_archive_unsafe": "The document file is malformed or unsafe and was not processed.",
     "source_ingestion_failed": "The source could not be prepared for AI use.",
     "text_decode_failed": "The text source could not be decoded.",
     "pdf_read_failed": "The PDF could not be read.",
@@ -63,6 +67,7 @@ _PUBLIC_FAILURE_MESSAGES = {
     "result_validation_failed": "The generated result did not pass validation.",
     "output_validation_failed": "The generated result did not pass validation.",
     "worker_interrupted_execution_uncertain": "The job stopped safely after a worker interruption.",
+    "dispatch_undeliverable": "The job could not be started. Please try again.",
 }
 
 _RETRYABLE_FAILURE_CODES = frozenset(
@@ -76,6 +81,7 @@ _RETRYABLE_FAILURE_CODES = frozenset(
         "provider_rate_limited",
         "provider_unavailable",
         "all_providers_failed",
+        "dispatch_undeliverable",
     }
 )
 
@@ -187,6 +193,17 @@ async def deliver_result_webhook(event_id: str) -> None:
             "ai_result_webhook_retry_scheduled",
             event_id=event_id,
             error_code=exc.code,
+        )
+        raise
+    except Exception as exc:
+        # Not an AppError (a bug, a driver error, ...): record it as one
+        # attempt with backoff now rather than leaving the row DISPATCHING
+        # until the stale-lock sweep.
+        await dispatcher.release_for_retry(uuid.UUID(event_id), exc)
+        logger.warning(
+            "ai_result_webhook_retry_scheduled",
+            event_id=event_id,
+            error_code=exc.__class__.__name__,
         )
         raise
     finally:

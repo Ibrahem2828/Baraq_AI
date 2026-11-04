@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import logging
+
 from celery import Celery
 from celery.signals import worker_process_init, worker_process_shutdown
+from sentry_sdk.integrations.celery import CeleryIntegration
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.core.metrics_runtime import mark_child_process_dead
+from app.core.redaction import RedactingLogFilter
+from app.core.sentry import init_sentry
 from app.services.pricing_guard import validate_pricing_coverage
 from app.workers.async_runner import close_runner, get_runner
 
@@ -13,6 +19,13 @@ settings = get_settings()
 # model that has no price (no-op for test/mock/replay).
 validate_pricing_coverage(settings)
 logger = get_logger(__name__)
+
+# Celery logs every failed task ("Task ... raised unexpected") with the raw
+# traceback, whose final line is str(exc) -- for a database error that is the
+# SQL statement with its bound parameters (learner content). Sanitize those
+# records before any handler formats them.
+for _celery_logger_name in ("celery.app.trace", "celery.worker.request"):
+    logging.getLogger(_celery_logger_name).addFilter(RedactingLogFilter())
 
 
 # celery-stubs leaves Signal.connect untyped.
@@ -28,7 +41,17 @@ def _init_worker_process(**_: object) -> None:
     to run first.
     """
     get_runner()
-    logger.info("ai_worker_process_initialized")
+    # Worker exceptions never reached Sentry: sentry_sdk.init used to exist
+    # only in app/main.py. Initialised per prefork child (Sentry's documented
+    # pattern -- the parent's client does not survive fork), with the same
+    # content scrubber as the API. No-op without SENTRY_DSN.
+    sentry_enabled = init_sentry(
+        dsn=settings.sentry_dsn,
+        environment=settings.app_env,
+        release=settings.app_version,
+        integrations=[CeleryIntegration()],
+    )
+    logger.info("ai_worker_process_initialized", sentry=sentry_enabled)
 
 
 # celery-stubs leaves Signal.connect untyped.
@@ -39,6 +62,9 @@ def _shutdown_worker_process(**_: object) -> None:
     interpreter starts tearing down, or `AsyncEngine.dispose()` may not get
     a live loop to run on at all."""
     close_runner()
+    # Multiprocess Prometheus: this child's live gauge files are dead now.
+    # (Counters/histograms deliberately stay so totals do not go backwards.)
+    mark_child_process_dead()
 
 
 celery_app = Celery(

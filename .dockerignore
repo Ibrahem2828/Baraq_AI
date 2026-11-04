@@ -1,16 +1,59 @@
+# Build context for the runtime image. The Dockerfile copies only
+# pyproject.toml, requirements.txt, README_AR.md, app/, config/, alembic/ and
+# alembic.ini; everything else is excluded so it can never leak into a layer
+# (secrets, VCS history, datasets, tests) and the context stays small.
+
+# --- secrets / local configuration (keep .env.example out too: not runtime) ---
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+.baraq_lab
+
+# --- VCS / CI / editor ---
 .git
 .gitignore
+.gitattributes
+.github
+.idea
+.vscode
+
+# --- caches and virtualenvs ---
 __pycache__
 *.py[cod]
 .pytest_cache
 .mypy_cache
 .ruff_cache
+.coverage
+htmlcov
 .venv
 venv
 build
 dist
 *.egg-info
+
+# --- not needed at runtime ---
+tests
+evals
+docs
+scripts
+deploy
+docker-compose*.yml
+Dockerfile
+.dockerignore
+Makefile
+CHANGELOG.md
+PRODUCTION_RELEASE_STATUS.md
 exports
 media
 render*
+
+# --- dev-only application code (Lab / standalone runtime / offline evals) ---
+# app/main.py imports these lazily, only when ENABLE_AI_LAB or
+# BARAQ_RUNTIME_MODE=lab is set, and production refuses both.
+# app/training stays: feedback_service imports it in production.
+app/lab
+app/application
+app/evals
+app/api/v1/lab.py

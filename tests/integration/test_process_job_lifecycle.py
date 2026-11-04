@@ -20,6 +20,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -30,12 +31,27 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.pool import NullPool
 
 import app.services.job_processor as processor
+import app.services.provider_budget as provider_budget_module
 import app.services.result_cache as result_cache
 from app.api.v1.jobs import to_job_view
-from app.core.errors import ProviderError
+from app.core.config import get_settings
+from app.core.errors import ProviderError, ValidationFailure
 from app.db.base import Base
-from app.models.ai_job import AIJob, AIOutput, JobDispatchOutboxEvent
-from app.models.enums import Character, JobStatus, ProviderAccount, TaskType
+from app.models.ai_job import (
+    AIJob,
+    AIOutput,
+    BudgetReservationHold,
+    JobDispatchOutboxEvent,
+    ProviderAttempt,
+)
+from app.models.enums import (
+    Character,
+    DispatchOutboxStatus,
+    JobStatus,
+    ProviderAccount,
+    ProviderAttemptStatus,
+    TaskType,
+)
 from app.models.result_cache import CachedAIResult
 from app.pipelines.base import AIPipeline, PipelineContext, PipelineResult
 from app.providers.base import ProviderResult, ProviderUsage
@@ -43,6 +59,7 @@ from app.schemas.common import Citation
 from app.services.generation import StructuredGenerationService
 from app.services.job_state_machine import TERMINAL_JOB_STATES
 from app.services.knowledge_policy import KnowledgePolicy
+from app.services.provider_budget import ProviderBudgetService
 from app.services.webhook_delivery import RESULT_WEBHOOK_EVENT, public_failure_message
 
 TEST_DATABASE_URL = os.environ.get("BARAQ_AI_TEST_DATABASE_URL", "").strip()
@@ -174,6 +191,7 @@ async def harness(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Harness]:
     monkeypatch.setattr(processor, "AsyncSessionLocal", maker)
     # The result cache deliberately writes on its own short-lived session.
     monkeypatch.setattr(result_cache, "AsyncSessionLocal", maker)
+    monkeypatch.setattr(provider_budget_module, "AsyncSessionLocal", maker)
     monkeypatch.setattr(processor, "BackendClient", FakeBackend)
     monkeypatch.setattr(Redis, "from_url", lambda *_, **__: FakeRedis())
 
@@ -220,7 +238,9 @@ async def test_a_successful_job_stores_one_output_one_webhook_and_a_cache_entry(
 
 async def test_a_provider_failure_records_failure_without_any_result(harness: Harness) -> None:
     def fail(_: PipelineContext) -> PipelineResult:
-        raise ProviderError("upstream 503 body=<student essay>", code="provider_timeout")
+        raise ProviderError(
+            "upstream 503 body=<student essay>", code="provider_timeout", retryable=False
+        )
 
     harness.pipeline = ScriptedPipeline(fail)
     job_id = await harness.make_job()
@@ -361,3 +381,203 @@ async def test_the_cache_never_crosses_users(harness: Harness) -> None:
 
 def test_terminal_states_are_exactly_the_three_end_states() -> None:
     assert set(TERMINAL_JOB_STATES) == {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELED}
+
+
+# --- job-level retry ---------------------------------------------------------
+#
+# A failed run is re-queued only when it is retryable AND provably spent
+# nothing; in every other case the job fails exactly as it always did.
+
+
+async def _outbox(harness: Harness, job_id: uuid.UUID) -> JobDispatchOutboxEvent | None:
+    async with harness.maker() as session:
+        event: JobDispatchOutboxEvent | None = await session.scalar(
+            select(JobDispatchOutboxEvent).where(
+                JobDispatchOutboxEvent.job_id == job_id,
+                JobDispatchOutboxEvent.event_type == "process_ai_job",
+            )
+        )
+        return event
+
+
+def _transient() -> ProviderError:
+    return ProviderError("backend 503", code="provider_unavailable", retryable=True)
+
+
+def _always_transient(_: PipelineContext) -> PipelineResult:
+    raise _transient()
+
+
+async def test_a_retryable_failure_that_spent_nothing_is_requeued_and_then_succeeds(
+    harness: Harness,
+) -> None:
+    outcomes: list[Any] = [_transient(), good_result()]
+
+    def flaky(_: PipelineContext) -> PipelineResult:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome  # type: ignore[no-any-return]
+
+    harness.pipeline = ScriptedPipeline(flaky)
+    job_id = await harness.make_job()
+
+    await harness.run(job_id)  # handled: the task itself does not fail
+
+    job = await harness.job(job_id)
+    assert job.status == JobStatus.QUEUED
+    assert job.retry_count == 1
+    assert job.error_code is None
+    assert await harness.webhooks(job_id) == 0, "Django must not hear about a non-final state"
+    event = await _outbox(harness, job_id)
+    assert event is not None
+    assert event.status == DispatchOutboxStatus.PENDING
+    assert event.attempt_count == 0
+    # Exponential backoff: not due for at least the base delay.
+    assert event.available_at.timestamp() > datetime.now(UTC).timestamp() + 5
+
+    await harness.run(job_id)  # the re-delivered message
+
+    job = await harness.job(job_id)
+    assert job.status == JobStatus.COMPLETED
+    assert job.retry_count == 1
+    assert await harness.count(AIOutput, job_id=job_id) == 1
+    assert await harness.webhooks(job_id) == 1
+    assert harness.pipeline.calls == 2
+
+
+async def test_a_retryable_failure_after_a_granted_reservation_is_never_replayed(
+    harness: Harness,
+) -> None:
+    async def spend_then_fail(context: PipelineContext) -> PipelineResult:
+        # A paid call was authorised and then failed -- even though it was
+        # released, the money may have been spent at the provider.
+        budget = ProviderBudgetService(context.session)
+        reservation = await budget.reserve(ProviderAccount.PRIMARY, 0.01, context.job.id)
+        assert reservation.granted
+        await budget.release(reservation)
+        raise _transient()
+
+    harness.pipeline = ScriptedPipeline(spend_then_fail)
+    job_id = await harness.make_job()
+
+    with pytest.raises(ProviderError):
+        await harness.run(job_id)
+
+    job = await harness.job(job_id)
+    assert job.status == JobStatus.FAILED
+    assert job.retry_count == 0
+    assert job.error_code == "provider_unavailable"
+    assert await harness.webhooks(job_id) == 1
+    assert await harness.count(BudgetReservationHold, job_id=job_id) == 0
+
+
+async def test_a_retryable_failure_with_a_provider_attempt_on_record_is_never_replayed(
+    harness: Harness,
+) -> None:
+    async def attempt_then_fail(context: PipelineContext) -> PipelineResult:
+        context.session.add(
+            ProviderAttempt(
+                job_id=context.job.id,
+                attempt_number=1,
+                provider_account=ProviderAccount.PRIMARY,
+                model_name="test-model",
+                request_id=context.job.request_id,
+                status=ProviderAttemptStatus.FAILED,
+            )
+        )
+        await context.session.commit()
+        raise _transient()
+
+    harness.pipeline = ScriptedPipeline(attempt_then_fail)
+    job_id = await harness.make_job()
+
+    with pytest.raises(ProviderError):
+        await harness.run(job_id)
+
+    assert (await harness.job(job_id)).status == JobStatus.FAILED
+    assert harness.pipeline.calls == 1
+
+
+async def test_a_job_that_has_used_all_its_attempts_ends_failed(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "job_max_attempts", 3)
+    harness.pipeline = ScriptedPipeline(_always_transient)
+    job_id = await harness.make_job()
+
+    # runs 1 and 2 are re-queued; run 3 (retry_count == 2) is final.
+    for expected_retry_count in (1, 2):
+        await harness.run(job_id)
+        job = await harness.job(job_id)
+        assert (job.status, job.retry_count) == (JobStatus.QUEUED, expected_retry_count)
+    with pytest.raises(ProviderError):
+        await harness.run(job_id)
+
+    job = await harness.job(job_id)
+    assert job.status == JobStatus.FAILED
+    assert job.retry_count == 2
+    assert job.error_code == "provider_unavailable"
+    assert harness.pipeline.calls == 3
+    assert await harness.webhooks(job_id) == 1
+
+
+async def test_job_max_attempts_of_one_disables_retry(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "job_max_attempts", 1)
+    harness.pipeline = ScriptedPipeline(_always_transient)
+    job_id = await harness.make_job()
+
+    with pytest.raises(ProviderError):
+        await harness.run(job_id)
+
+    assert (await harness.job(job_id)).status == JobStatus.FAILED
+
+
+async def test_a_non_retryable_failure_is_never_retried(harness: Harness) -> None:
+    def invalid(_: PipelineContext) -> PipelineResult:
+        raise ValidationFailure("bad input")
+
+    harness.pipeline = ScriptedPipeline(invalid)
+    job_id = await harness.make_job()
+
+    with pytest.raises(ValidationFailure):
+        await harness.run(job_id)
+
+    job = await harness.job(job_id)
+    assert job.status == JobStatus.FAILED
+    assert job.retry_count == 0
+
+
+async def test_a_job_canceled_while_failing_is_not_requeued(harness: Harness) -> None:
+    job_id = await harness.make_job()
+
+    async def cancel_then_fail(context: PipelineContext) -> PipelineResult:
+        async with harness.maker() as other:
+            job = await other.get(AIJob, context.job.id)
+            assert job is not None
+            job.status = JobStatus.CANCELED
+            await other.commit()
+        raise _transient()
+
+    harness.pipeline = ScriptedPipeline(cancel_then_fail)
+
+    with pytest.raises(ProviderError):
+        await harness.run(job_id)
+
+    job = await harness.job(job_id)
+    assert job.status == JobStatus.CANCELED
+    assert job.retry_count == 0
+    assert await harness.webhooks(job_id) == 0
+
+
+async def test_a_failed_job_is_left_alone_when_redelivered(harness: Harness) -> None:
+    harness.pipeline = ScriptedPipeline(lambda _: good_result())
+    job_id = await harness.make_job(status=JobStatus.FAILED, error_code="provider_timeout")
+
+    await harness.run(job_id)
+
+    assert harness.pipeline.calls == 0
+    job = await harness.job(job_id)
+    assert (job.status, job.retry_count) == (JobStatus.FAILED, 0)

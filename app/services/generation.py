@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError, ProviderError
+from app.core.redaction import sanitize_exception
 from app.core.retry import RandomFn, SleepFn, backoff_delay
 from app.core.telemetry import AI_COST_USD, AI_PROVIDER_ATTEMPTS, AI_PROVIDER_LATENCY
 from app.models.ai_job import AIJob, ProviderAttempt
@@ -154,7 +155,7 @@ class StructuredGenerationService:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     attempt.status = ProviderAttemptStatus.FAILED
                     attempt.error_code = exc.code
-                    attempt.error_message = exc.message[:4000]
+                    attempt.error_message = sanitize_exception(exc)
                     attempt.retryable = exc.retryable
                     attempt.latency_ms = elapsed_ms
                     await self.budget.release(reservation)
@@ -181,7 +182,7 @@ class StructuredGenerationService:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     attempt.status = ProviderAttemptStatus.FAILED
                     attempt.error_code = exc.__class__.__name__
-                    attempt.error_message = str(exc)[:4000]
+                    attempt.error_message = sanitize_exception(exc)
                     attempt.retryable = True
                     attempt.latency_ms = elapsed_ms
                     await self.budget.release(reservation)

@@ -24,6 +24,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AppError, ProviderError, ValidationFailure
 from app.core.logging import get_logger
 from app.core.profanity import redact_model_list, redact_profanity
+from app.core.redaction import sanitize_exception
 from app.core.retry import RandomFn, SleepFn, backoff_delay
 from app.core.security_flags import suspicious_source_flags
 from app.db.session import AsyncSessionLocal
@@ -252,7 +253,7 @@ async def _transcribe_with_retry(
                 attempt.error_code = (
                     exc.code if isinstance(exc, AppError) else exc.__class__.__name__
                 )
-                attempt.error_message = str(exc)[:4000]
+                attempt.error_message = sanitize_exception(exc)
                 attempt.retryable = retryable
                 attempt.latency_ms = int((time.perf_counter() - started) * 1000)
                 if not settled:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -117,7 +118,24 @@ class JobService:
             versions[source_id] = manifest.content_sha256
         return versions
 
+    @staticmethod
+    def _user_lock_key(user_id: str) -> int:
+        """Stable signed 64-bit key for pg_advisory_xact_lock (namespaced so it
+        cannot collide with another feature's advisory locks by accident)."""
+        digest = hashlib.blake2b(f"ai_jobs:active_cap:{user_id}".encode(), digest_size=8).digest()
+        return int.from_bytes(digest, "big", signed=True)
+
     async def _ensure_below_active_job_cap(self, user_id: str) -> None:
+        # count-then-insert is a race: two concurrent submits both count N-1
+        # and both insert. Serialise per user with a transaction-scoped
+        # advisory lock (released at commit/rollback of the creating
+        # transaction, so the next submit's count sees this insert). Other
+        # users are not blocked. Only PostgreSQL has advisory locks; other
+        # dialects (unit-test engines) skip it.
+        if self.session.get_bind().dialect.name == "postgresql":
+            await self.session.execute(
+                select(func.pg_advisory_xact_lock(self._user_lock_key(user_id)))
+            )
         cap = get_settings().max_active_jobs_per_user
         active = await self.session.scalar(
             select(func.count())

@@ -52,6 +52,9 @@ class DispatchOutboxStatus(StrEnum):
     PENDING = "pending"
     DISPATCHING = "dispatching"
     DISPATCHED = "dispatched"
+    # Parked after exhausting the delivery policy (max attempts / max age); no
+    # longer claimed by the dispatcher. See OutboxDispatcher._mark_dead.
+    DEAD = "dead"
 
 
 class Provider(StrEnum):

@@ -3,13 +3,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from kombu.exceptions import (
-    OperationalError as KombuOperationalError,
-)
 from sqlalchemy import select, update
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.core.telemetry import AI_OUTBOX_DEAD_LETTERS
 from app.db.session import AsyncSessionLocal
 from app.models.ai_job import JobDispatchOutboxEvent
 from app.models.enums import DispatchOutboxStatus
@@ -35,6 +33,39 @@ class OutboxDispatcher:
             await session.commit()
             return int(getattr(result, "rowcount", 0) or 0)
 
+    @staticmethod
+    def _dead_reason(event: JobDispatchOutboxEvent, now: datetime) -> str | None:
+        """Why this event has used up its delivery policy, or None while it
+        still may be retried. `attempt_count` counts claims (incremented when
+        claimed), so it equals the number of delivery attempts made so far."""
+        settings = get_settings()
+        if event.attempt_count >= settings.outbox_max_attempts:
+            return "max_attempts"
+        created = event.created_at
+        if created is not None:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
+            if (now - created).total_seconds() > settings.outbox_max_age_seconds:
+                return "max_age"
+        return None
+
+    @staticmethod
+    def _mark_dead(event: JobDispatchOutboxEvent, reason: str) -> None:
+        """Park the event. Logs ids only (never payload/error text) and counts
+        it. The row is kept for inspection; the job-level consequence (a QUEUED
+        job whose dispatch died is failed by stale-job recovery, a terminal
+        job's result stays pollable by Django) is handled elsewhere."""
+        event.status = DispatchOutboxStatus.DEAD
+        event.locked_at = None
+        event.last_error = f"dead:{reason}"[:200]
+        AI_OUTBOX_DEAD_LETTERS.labels(event.event_type).inc()
+        logger.error(
+            "ai_outbox_dead_lettered",
+            event_id=str(event.id),
+            job_id=str(event.job_id),
+            reason=reason,
+        )
+
     async def claim_pending(self) -> list[JobDispatchOutboxEvent]:
         settings = get_settings()
         now = datetime.now(UTC)
@@ -53,12 +84,18 @@ class OutboxDispatcher:
                     )
                 ).all()
             )
+            claimed: list[JobDispatchOutboxEvent] = []
             for event in events:
+                reason = self._dead_reason(event, now)
+                if reason is not None:
+                    self._mark_dead(event, reason)
+                    continue
                 event.status = DispatchOutboxStatus.DISPATCHING
                 event.locked_at = now
                 event.attempt_count += 1
+                claimed.append(event)
             await session.commit()
-            return events
+            return claimed
 
     async def mark_dispatched(self, event_id: object) -> None:
         async with AsyncSessionLocal() as session:
@@ -76,6 +113,11 @@ class OutboxDispatcher:
         async with AsyncSessionLocal() as session:
             event = await session.get(JobDispatchOutboxEvent, event_id, with_for_update=True)
             if event is None:
+                return
+            reason = self._dead_reason(event, datetime.now(UTC))
+            if reason is not None:
+                self._mark_dead(event, reason)
+                await session.commit()
                 return
             delay_seconds = min(
                 2 ** min(event.attempt_count, 16), settings.outbox_retry_max_seconds
@@ -105,7 +147,12 @@ class OutboxDispatcher:
         for event in events:
             try:
                 enqueue(event)
-            except (ConnectionError, OSError, TimeoutError, KombuOperationalError) as exc:
+            except Exception as exc:
+                # Any failure to hand the event over -- broker down (OSError /
+                # kombu OperationalError) but equally a serialization or routing
+                # error -- is recorded as one attempt with backoff right away,
+                # instead of leaving the row DISPATCHING until the stale-lock
+                # sweep and aborting the rest of this batch.
                 await self.release_for_retry(event.id, exc)
             else:
                 if event.event_type == "process_ai_job":

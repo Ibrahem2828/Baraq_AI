@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.errors import ValidationFailure
+from app.core.redaction import sanitize_exception
 from app.models.enums import SourceStatus
 from app.models.source import SourceDocument
 from app.rag.chunker import ArabicAwareChunker
@@ -132,6 +133,16 @@ class SourceIngestionService:
             chunks = self.chunker.chunk(extracted)
             if not chunks:
                 raise ValidationFailure("No useful text chunks were extracted", code="empty_chunks")
+            # Checked before the first embedding call: this is the cost gate.
+            if len(chunks) > self.settings.max_source_chunks:
+                raise ValidationFailure(
+                    "The source produces more chunks than the AI service can index",
+                    code="source_too_many_chunks",
+                    details={
+                        "chunk_count": len(chunks),
+                        "max_chunks": self.settings.max_source_chunks,
+                    },
+                )
             document.status = SourceStatus.EMBEDDING
             document.page_count = int(extracted.metadata.get("page_count") or 0) or None
             await self.session.flush()
@@ -160,7 +171,7 @@ class SourceIngestionService:
             await self.session.commit()
         except Exception as exc:
             document.status = SourceStatus.FAILED
-            document.extraction_error = str(exc)[:4000]
+            document.extraction_error = sanitize_exception(exc)
             await self.session.commit()
             raise
         return manifest

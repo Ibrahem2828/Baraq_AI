@@ -264,3 +264,22 @@ async def test_queued_job_is_never_failed_when_recoveries_run_out() -> None:
     ) == (0, 0)
     assert job.status == JobStatus.QUEUED
     assert event.status == DispatchOutboxStatus.DISPATCHED
+
+
+@pytest.mark.asyncio
+async def test_queued_job_whose_dispatch_event_is_dead_is_failed_not_stranded(
+    budget_sqlite: async_sessionmaker[Any],
+) -> None:
+    """The dispatcher gave up on handing the job to a worker; nothing will ever
+    start it, so it must end FAILED (and Django be told) rather than sit QUEUED."""
+    job = _job(JobStatus.QUEUED)
+    event = _process_event(job, DispatchOutboxStatus.DEAD)
+    session = _RecoverySession([job], event)
+
+    assert await recover_stale_jobs(
+        session, stale_after_seconds=60, max_recoveries=2  # type: ignore[arg-type]
+    ) == (0, 1)
+    assert job.status == JobStatus.FAILED
+    assert job.error_code == "dispatch_undeliverable"
+    assert event.status == DispatchOutboxStatus.DEAD
+    assert [item.event_type for item in session.added] == [RESULT_WEBHOOK_EVENT]

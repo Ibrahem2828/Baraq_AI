@@ -7,6 +7,7 @@ from typing import cast
 import structlog
 
 from app.core.config import get_settings
+from app.core.redaction import structlog_exc_processor
 
 
 def configure_logging() -> None:
@@ -22,7 +23,10 @@ def configure_logging() -> None:
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
             structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
+            # Sanitized traceback: the stock format_exc_info prints each
+            # exception's message, which for database errors includes the
+            # statement's bound parameters (learner content).
+            structlog_exc_processor,
             structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(

@@ -45,5 +45,6 @@ class HealthStatus(StrictModel):
     status: str
     database: str | None = None
     redis: str | None = None
+    broker: str | None = None
     migrations: str | None = None
     timestamp: datetime

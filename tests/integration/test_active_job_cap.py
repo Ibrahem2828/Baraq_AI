@@ -118,3 +118,44 @@ async def test_a_replayed_request_is_answered_even_at_the_cap(
     replay = await submit(maker, "user-1", "job-a")
 
     assert replay.id == first.id
+
+
+async def test_concurrent_submits_cannot_exceed_the_cap(
+    maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """count-then-insert used to let N simultaneous submits all see "below the
+    cap". The per-user advisory lock makes exactly `cap` of them win."""
+    import asyncio
+
+    monkeypatch.setattr(get_settings(), "max_active_jobs_per_user", 2)
+
+    outcomes = await asyncio.gather(
+        *(submit(maker, "user-1", f"job-{index}") for index in range(8)),
+        return_exceptions=True,
+    )
+
+    created = [item for item in outcomes if isinstance(item, AIJob)]
+    refused = [item for item in outcomes if isinstance(item, RateLimitError)]
+    assert len(created) == 2, outcomes
+    assert len(refused) == 6, outcomes
+
+
+async def test_the_lock_is_per_user_so_other_users_are_not_blocked(
+    maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(get_settings(), "max_active_jobs_per_user", 1)
+
+    outcomes = await asyncio.gather(
+        *(submit(maker, f"user-{index}", f"job-{index}") for index in range(5))
+    )
+
+    assert len(outcomes) == 5
+
+
+def test_the_advisory_lock_key_is_a_stable_signed_64_bit_int() -> None:
+    key = JobService._user_lock_key("user-1")
+    assert key == JobService._user_lock_key("user-1")
+    assert key != JobService._user_lock_key("user-2")
+    assert -(2**63) <= key < 2**63

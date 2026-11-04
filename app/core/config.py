@@ -118,6 +118,11 @@ class Settings(BaseSettings):
     outbox_dispatch_batch_size: int = Field(default=20, ge=1, le=200)
     outbox_lock_timeout_seconds: int = Field(default=120, ge=10, le=3600)
     outbox_retry_max_seconds: int = Field(default=300, ge=1, le=3600)
+    # Dead-letter policy: an outbox row that has failed this many delivery
+    # attempts, or has been undelivered this long, is parked as `dead`
+    # (logged at ERROR and counted) instead of being retried forever.
+    outbox_max_attempts: int = Field(default=20, ge=1, le=1000)
+    outbox_max_age_seconds: int = Field(default=86400, ge=60, le=2592000)
 
     openai_primary_enabled: bool = True
     openai_primary_api_key: SecretStr = SecretStr("")
@@ -184,6 +189,23 @@ class Settings(BaseSettings):
     rag_min_similarity: float = 0.20
 
     max_source_file_bytes: int = 50 * 1024 * 1024
+    # Extraction/ingestion caps, enforced before any embedding spend. The byte
+    # cap above says nothing about how much text a file expands into: a few
+    # MB of PDF can hold thousands of pages and an OOXML archive can inflate
+    # hundreds of times. Defaults are sized so an ordinary textbook (~800
+    # pages, ~3M characters) is accepted; the Django upload validator accepts
+    # any file up to 50MB, so these are the AI-side ceiling on top of it.
+    max_source_pages: int = Field(default=800, ge=1, le=20_000)
+    max_source_characters: int = Field(default=3_000_000, ge=1_000, le=50_000_000)
+    max_source_chunks: int = Field(default=4_000, ge=1, le=100_000)
+    # DOCX/PPTX are zip archives. The first three mirror the Django validator
+    # (apps/sources/validators.py) so anything it accepts normally passes
+    # here too; the per-XML-part cap is AI-only because python-docx/pptx
+    # parse each XML part fully into memory.
+    max_archive_entries: int = Field(default=5_000, ge=1, le=100_000)
+    max_archive_uncompressed_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
+    max_archive_compression_ratio: int = Field(default=150, ge=1, le=10_000)
+    max_archive_xml_part_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
     max_audio_file_bytes: int = 200 * 1024 * 1024
     # Hard ceiling on a recording's duration. Enforced before any provider
     # spend (see app/pipelines/sada.py), and also the per-call budget
@@ -224,11 +246,21 @@ class Settings(BaseSettings):
     training_candidate_retention_days: int = 365
     job_stale_after_seconds: int = 900
     job_max_recoveries: int = 2
+    # Job-level retry of a failed run: total executions allowed (1 = the first
+    # run only, i.e. retry disabled; default 3 = the original plus 2 extra).
+    # Only a retryable failure that provably spent nothing is ever retried,
+    # and the count is shared with stale-job recovery (AIJob.retry_count).
+    job_max_attempts: int = Field(default=3, ge=1, le=6)
+    job_retry_backoff_base_seconds: int = Field(default=30, ge=1, le=600)
+    job_retry_backoff_max_seconds: int = Field(default=600, ge=1, le=3600)
     training_consent_required: bool = True
 
     sentry_dsn: str | None = None
     prometheus_enabled: bool = True
-    otel_exporter_otlp_endpoint: str | None = None
+    # OpenTelemetry export is not implemented (OTEL_EXPORTER_OTLP_ENDPOINT was a
+    # dead setting and has been removed). Metrics: Prometheus (/metrics, with
+    # multiprocess aggregation when PROMETHEUS_MULTIPROC_DIR is set, see
+    # app/core/metrics_runtime.py); errors: Sentry (API and worker processes).
     enable_legacy_public_api: bool = False
     enable_admin_api: bool = False
     enable_ai_lab: bool = False

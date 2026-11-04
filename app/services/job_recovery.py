@@ -52,6 +52,27 @@ async def _event(
     return created
 
 
+async def schedule_process_dispatch(
+    session: AsyncSession,
+    job: AIJob,
+    *,
+    available_at: datetime | None = None,
+    last_error: str | None = None,
+) -> JobDispatchOutboxEvent:
+    """(Re)arm the job's durable process_ai_job outbox event so the dispatcher
+    hands it to Celery again, no earlier than `available_at` (the backoff).
+    The unique (job, event type) row is reused; its delivery-attempt counter is
+    reset so a re-run starts with a fresh dead-letter budget."""
+    dispatch = await _event(session, job, PROCESS_JOB_EVENT)
+    dispatch.status = DispatchOutboxStatus.PENDING
+    dispatch.available_at = available_at or datetime.now(UTC)
+    dispatch.locked_at = None
+    dispatch.last_error = last_error
+    dispatch.dispatched_at = None
+    dispatch.attempt_count = 0
+    return dispatch
+
+
 async def ensure_result_delivery(session: AsyncSession, job: AIJob) -> None:
     """Persist one final webhook event without rerunning any AI operation."""
     await _event(session, job, RESULT_WEBHOOK_EVENT)
@@ -85,6 +106,7 @@ async def recover_stale_jobs(
     requeued = failed = 0
     for job in jobs:
         existing: JobDispatchOutboxEvent | None = None
+        dispatch_dead = False
         if job.status == JobStatus.QUEUED:
             # A queued job whose dispatch was already handed to the broker but
             # never reached PREPARING was orphaned: the worker died (or raised)
@@ -101,12 +123,22 @@ async def recover_stale_jobs(
                 )
                 .with_for_update()
             )
-            if existing is not None and existing.status != DispatchOutboxStatus.DISPATCHED:
-                continue
-            if job.retry_count >= max_recoveries:
+            if existing is not None and existing.status == DispatchOutboxStatus.DEAD:
+                # The dispatcher gave up on handing this job to a worker (see
+                # OutboxDispatcher dead-lettering). Nothing will ever start it,
+                # so fail it visibly instead of leaving it QUEUED forever. It
+                # never ran, so nothing was spent.
+                dispatch_dead = True
+            elif (
+                existing is not None and existing.status != DispatchOutboxStatus.DISPATCHED
+            ) or job.retry_count >= max_recoveries:
                 continue
         action = recovery_action(job.status)
-        if action == RecoveryAction.REQUEUE and job.retry_count < max_recoveries:
+        if (
+            not dispatch_dead
+            and action == RecoveryAction.REQUEUE
+            and job.retry_count < max_recoveries
+        ):
             job.status = JobStatus.QUEUED
             job.retry_count += 1
             job.progress_message = "Recovered after worker interruption"
@@ -116,6 +148,7 @@ async def recover_stale_jobs(
             dispatch.locked_at = None
             dispatch.last_error = None
             dispatch.dispatched_at = None
+            dispatch.attempt_count = 0
             requeued += 1
             continue
 
@@ -129,14 +162,21 @@ async def recover_stale_jobs(
         released = await ProviderBudgetService(session).release_orphaned_holds(job.id)
 
         job.status = JobStatus.FAILED
-        job.error_code = "worker_interrupted_execution_uncertain"
-        job.error_message = "Worker stopped after processing began; provider replay was suppressed"
-        job.progress_message = (
-            f"Job failed safely after worker interruption; released ${released:.4f} "
-            "in orphaned provider budget reservations"
-            if released > 0
-            else "Job failed safely after worker interruption"
-        )
+        if dispatch_dead:
+            job.error_code = "dispatch_undeliverable"
+            job.error_message = "The job could not be handed to a worker; it never started"
+            job.progress_message = "Job failed because it could not be dispatched"
+        else:
+            job.error_code = "worker_interrupted_execution_uncertain"
+            job.error_message = (
+                "Worker stopped after processing began; provider replay was suppressed"
+            )
+            job.progress_message = (
+                f"Job failed safely after worker interruption; released ${released:.4f} "
+                "in orphaned provider budget reservations"
+                if released > 0
+                else "Job failed safely after worker interruption"
+            )
         job.completed_at = datetime.now(UTC)
         delivery = await _event(session, job, RESULT_WEBHOOK_EVENT)
         delivery.status = DispatchOutboxStatus.PENDING

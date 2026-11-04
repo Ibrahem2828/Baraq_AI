@@ -17,6 +17,9 @@ COPY alembic.ini ./alembic.ini
 RUN pip install --upgrade pip && pip install .
 
 RUN useradd --create-home --uid 10001 appuser && chown -R appuser:appuser /app
+# Shared Prometheus multiprocess directory (see app/core/metrics_runtime.py). Created
+# here, owned by appuser, so a named volume mounted on it inherits that ownership.
+RUN mkdir -p /var/run/prometheus_multiproc && chown appuser:appuser /var/run/prometheus_multiproc
 USER appuser
 
 EXPOSE 8000

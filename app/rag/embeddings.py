@@ -5,12 +5,22 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.errors import AppError, ProviderError
 from app.providers.candidate import ProviderCandidate
 from app.providers.capabilities import Capability
 from app.providers.model_aliases import embedding_model_for
 from app.providers.router import ProviderRouter
 from app.services.cost import estimate_tokens, get_cost_calculator
 from app.services.provider_budget import ProviderBudgetService
+
+
+def _signals_provider_unavailable(exc: Exception) -> bool:
+    """Retryable provider/availability failures (429, 5xx, timeouts, network)
+    count against the account's circuit; non-retryable ones (400 invalid input,
+    401/403 auth, validation) and programming errors do not."""
+    if isinstance(exc, AppError):
+        return exc.retryable
+    return isinstance(exc, ConnectionError | TimeoutError | OSError)
 
 
 class EmbeddingService:
@@ -25,6 +35,7 @@ class EmbeddingService:
     async def embed_documents(self, texts: list[str], routing_key: str) -> list[list[float]]:
         candidates = await self.router.candidates_for_capability(Capability.EMBEDDINGS, routing_key)
         last_error: Exception | None = None
+        budget_refused = False
         for candidate in candidates:
             if candidate.instance is None:
                 continue
@@ -32,17 +43,32 @@ class EmbeddingService:
                 vectors = await self._embed_within_budget(candidate, texts)
             except Exception as exc:
                 last_error = exc
-                await self.router.circuit.record_failure(candidate.account_id)
+                # The circuit is shared by every job on this account, so only
+                # evidence about the account's availability may open it. A 400
+                # caused by one poisoned input says nothing about the account
+                # and must not block generation for everyone else.
+                if _signals_provider_unavailable(exc):
+                    await self.router.circuit.record_failure(candidate.account_id)
                 continue
             if vectors is None:
                 # Budget ran out partway through this candidate's batches --
                 # try the next fallback candidate instead of returning a
                 # partial embedding set.
+                budget_refused = True
                 continue
             await self.router.circuit.record_success(candidate.account_id)
             return vectors
         if last_error:
             raise last_error
+        if budget_refused:
+            # Every candidate was out of budget: say so under its own code
+            # rather than returning nothing (which callers saw as
+            # `embedding_count_mismatch`).
+            raise ProviderError(
+                "The provider budget for this period is exhausted",
+                code="provider_budget_exhausted",
+                retryable=False,
+            )
         return []
 
     async def _embed_within_budget(

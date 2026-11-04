@@ -5,15 +5,37 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal
 from app.models.ai_job import BudgetReservationHold, ProviderUsageMonth
 from app.models.enums import ProviderAccount
 from app.providers.base import EmbeddingResult, ProviderResult, TranscriptionResult
+
+logger = get_logger(__name__)
+
+# In-process ledger of jobs that have been granted at least one provider
+# reservation during this worker's current attempt. A reservation means a paid
+# call may have been issued -- even when it was later released after a failure
+# -- and nothing in the database records that for embeddings/transcription
+# (those have no ProviderAttempt row, and the hold row is deleted when it is
+# settled). The job processor consults this before it will retry a failed job,
+# so "no reservation was ever granted" is a positive proof of zero spend
+# rather than an assumption. It lives only as long as the process_job call
+# that owns it (which discards the entry in its `finally`).
+_JOBS_WITH_GRANTED_RESERVATIONS: set[uuid.UUID] = set()
+
+
+def job_may_have_spent(job_id: uuid.UUID) -> bool:
+    return job_id in _JOBS_WITH_GRANTED_RESERVATIONS
+
+
+def forget_job_spend(job_id: uuid.UUID) -> None:
+    _JOBS_WITH_GRANTED_RESERVATIONS.discard(job_id)
 
 
 @dataclass(slots=True, frozen=True)
@@ -106,6 +128,7 @@ class ProviderBudgetService:
             )
             session.add(hold)
             await session.commit()
+        _JOBS_WITH_GRANTED_RESERVATIONS.add(job_id)
         return BudgetReservation(
             account=account, reserved_usd=max_cost_usd, granted=True, hold_id=hold.id
         )
@@ -139,6 +162,25 @@ class ProviderBudgetService:
             # retry once, and this time FOR UPDATE finds and locks it.
             return await self._reserve_once(account, max_cost_usd, job_id)
 
+    @staticmethod
+    async def _lock_hold(
+        session: AsyncSession, reservation: BudgetReservation
+    ) -> tuple[bool, BudgetReservationHold | None]:
+        """Lock the reservation's hold row FIRST -- before any usage row.
+
+        Every settlement path (commit_actual, release, release_orphaned_holds)
+        takes locks in the same order, hold then usage, so two of them can
+        never wait on each other's second lock. (reserve() only ever locks the
+        usage row and then inserts a brand-new hold, so it cannot take part in
+        a cycle.) Returns (tracked, hold): `tracked` is False for a reservation
+        without a hold_id (nothing to verify), and `hold` is None when the row
+        is already gone -- settled by another path or given back by recovery.
+        """
+        if reservation.hold_id is None:
+            return False, None
+        hold = await session.get(BudgetReservationHold, reservation.hold_id, with_for_update=True)
+        return True, hold
+
     async def commit_actual(
         self,
         reservation: BudgetReservation,
@@ -147,44 +189,65 @@ class ProviderBudgetService:
         """Reconcile a granted reservation with the real cost of a call that
         succeeded: release the hold and record the real usage/cost in the
         same locked row update, so nothing is ever double-counted. Uses its
-        own short-lived session, same reasoning as `reserve()`."""
+        own short-lived session, same reasoning as `reserve()`.
+
+        Idempotent with respect to the hold: if the hold row is already gone
+        (recovery gave the reservation back while this call was still in
+        flight) the reserved total is NOT decremented a second time -- that
+        would release money some other job's hold still counts. The call did
+        happen and was paid for, so its real usage is still recorded; a
+        warning is logged. Over-counting spend is the safe direction."""
         async with AsyncSessionLocal() as session:
+            tracked, hold = await self._lock_hold(session, reservation)
             usage = await self._locked_usage_row(session, reservation.account)
-            usage.reserved_cost_usd = round(
-                max(0.0, usage.reserved_cost_usd - reservation.reserved_usd), 8
-            )
+            if tracked and hold is None:
+                logger.warning(
+                    "budget_hold_already_settled",
+                    operation="commit_actual",
+                    hold_id=str(reservation.hold_id),
+                    account=reservation.account.value,
+                )
+            else:
+                usage.reserved_cost_usd = round(
+                    max(0.0, usage.reserved_cost_usd - reservation.reserved_usd), 8
+                )
             usage.request_count += 1
             usage.input_tokens += result.usage.input_tokens
             usage.output_tokens += result.usage.output_tokens
             usage.estimated_cost_usd = round(
                 usage.estimated_cost_usd + result.estimated_cost_usd, 8
             )
-            if reservation.hold_id is not None:
-                await session.execute(
-                    delete(BudgetReservationHold).where(
-                        BudgetReservationHold.id == reservation.hold_id
-                    )
-                )
+            if hold is not None:
+                await session.delete(hold)
             await session.commit()
 
     async def release(self, reservation: BudgetReservation) -> None:
         """Give back a reservation that was never spent: the call failed,
         raised before completion, or a different candidate succeeded
-        instead. A no-op for a reservation that was never granted. Uses its
-        own short-lived session, same reasoning as `reserve()`."""
+        instead. A no-op for a reservation that was never granted, and --
+        with a warning -- for one whose hold row is already gone (settled, or
+        released by job recovery), so a double release can never under-count
+        what other holds still reserve. Uses its own short-lived session,
+        same reasoning as `reserve()`."""
         if not reservation.granted or reservation.reserved_usd <= 0:
             return
         async with AsyncSessionLocal() as session:
+            tracked, hold = await self._lock_hold(session, reservation)
+            if tracked and hold is None:
+                logger.warning(
+                    "budget_hold_already_settled",
+                    operation="release",
+                    hold_id=str(reservation.hold_id),
+                    account=reservation.account.value,
+                )
+                await session.commit()
+                return
             usage = await self._locked_usage_row(session, reservation.account)
             usage.reserved_cost_usd = round(
                 max(0.0, usage.reserved_cost_usd - reservation.reserved_usd), 8
             )
-            if reservation.hold_id is not None:
-                await session.execute(
-                    delete(BudgetReservationHold).where(
-                        BudgetReservationHold.id == reservation.hold_id
-                    )
-                )
+            if hold is not None:
+                await session.delete(hold)
             await session.commit()
 
     async def release_orphaned_holds(self, job_id: uuid.UUID) -> float:
@@ -200,6 +263,9 @@ class ProviderBudgetService:
                 await session.scalars(
                     select(BudgetReservationHold)
                     .where(BudgetReservationHold.job_id == job_id)
+                    # Holds first (locked here), usage rows second, accounts in
+                    # a fixed order -- the same order commit_actual/release use.
+                    .order_by(BudgetReservationHold.provider_account, BudgetReservationHold.id)
                     .with_for_update()
                 )
             ).all()

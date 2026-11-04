@@ -1,3 +1,11 @@
+# PROMETHEUS_MULTIPROC_DIR makes /metrics on ai-api include the Celery workers'
+# counters (requests, cost, provider latency). It must be a directory shared by
+# the API and every worker, so it is one named volume -- a per-container tmpfs
+# would hide the workers' samples from the API. It is a real environment
+# variable (read by prometheus_client at import), not just a .env entry.
+x-prometheus-multiproc: &prometheus-multiproc
+  PROMETHEUS_MULTIPROC_DIR: /var/run/prometheus_multiproc
+
 services:
   ai-migrate:
     build: .
@@ -13,6 +21,9 @@ services:
     env_file: .env
     command:
       ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "${TRUSTED_PROXY_IPS:-127.0.0.1}"]
+    environment: *prometheus-multiproc
+    volumes:
+      - baraq_ai_prometheus:/var/run/prometheus_multiproc
     depends_on:
       postgres:
         condition: service_healthy
@@ -22,10 +33,38 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # Interactive generation, source ingestion and background/outbox/webhook work.
+  # Child recycling bounds slow memory growth from long-lived provider SDKs.
   ai-worker:
     build: .
     env_file: .env
-    command: celery -A app.workers.celery_app:celery_app worker --loglevel=INFO --concurrency=2 --queues=ai_interactive,ai_audio,ai_ingestion,ai_background
+    environment: *prometheus-multiproc
+    command: celery -A app.workers.celery_app:celery_app worker --hostname=ai-worker@%h --loglevel=INFO --concurrency=2 --max-tasks-per-child=200 --queues=ai_interactive,ai_ingestion,ai_background
+    mem_limit: 1536m
+    volumes:
+      - baraq_ai_prometheus:/var/run/prometheus_multiproc
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Sada (audio transcription): ffmpeg decoding and chunked 2-hour recordings
+  # are memory-hungry and run for hours, so they get their own worker with one
+  # slot, an aggressive child-recycling interval and a hard memory ceiling. A
+  # long recording can no longer starve quizzes/summaries of worker slots, and
+  # an OOM kill here does not take interactive work down with it.
+  ai-worker-audio:
+    build: .
+    env_file: .env
+    environment: *prometheus-multiproc
+    command: celery -A app.workers.celery_app:celery_app worker --hostname=ai-worker-audio@%h --loglevel=INFO --concurrency=1 --max-tasks-per-child=5 --queues=ai_audio
+    mem_limit: 2048m
+    volumes:
+      - baraq_ai_prometheus:/var/run/prometheus_multiproc
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,3 +115,4 @@ services:
 volumes:
   baraq_ai_postgres:
   baraq_ai_redis:
+  baraq_ai_prometheus:
