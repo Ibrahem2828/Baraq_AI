@@ -7,6 +7,7 @@ from typing import Any
 import yaml
 
 from app.core.config import get_settings
+from app.core.errors import AppError
 
 # Rough, standard English/Arabic-mixed-text heuristic (~4 characters per
 # token) used only where a provider genuinely never reports exact usage
@@ -20,10 +21,44 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // CHARS_PER_TOKEN_ESTIMATE) if text else 0
 
 
+class UnpricedModelError(AppError):
+    """A paid call was priced for a model that has no entry in pricing.yaml.
+
+    Pricing it as $0 would silently disable budget gating for that model, so
+    outside mock/test operation it is a hard, non-retryable failure."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__(
+            f"Model '{model}' has no entry in the pricing configuration",
+            "model_unpriced",
+            500,
+            {"model": model},
+            False,
+        )
+
+
 class CostCalculator:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, strict: bool | None = None) -> None:
         self.path = path
+        # None: decided per call from the live settings -- unknown models are
+        # an error only when real providers are in use (see `is_strict`).
+        self._strict = strict
         self.data: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+    def is_strict(self) -> bool:
+        if self._strict is not None:
+            return self._strict
+        settings = get_settings()
+        return settings.provider_mode == "live" and settings.app_env != "test"
+
+    def _prices(self, model: str) -> dict[str, Any]:
+        models: dict[str, Any] = self.data.get("models", {}) or {}
+        prices = models.get(model)
+        if prices is None:
+            if self.is_strict():
+                raise UnpricedModelError(model)
+            return {}
+        return dict(prices)
 
     @property
     def version(self) -> str:
@@ -32,7 +67,7 @@ class CostCalculator:
     def token_cost(
         self, model: str, *, input_tokens: int, output_tokens: int, cached_input_tokens: int = 0
     ) -> float:
-        prices = self.data.get("models", {}).get(model, {})
+        prices = self._prices(model)
         uncached = max(0, input_tokens - cached_input_tokens)
         input_cost = uncached * float(prices.get("input_per_million", 0)) / 1_000_000
         cached_cost = (
@@ -44,7 +79,7 @@ class CostCalculator:
         return round(input_cost + cached_cost + output_cost, 8)
 
     def audio_cost(self, model: str, seconds: float) -> float:
-        prices = self.data.get("models", {}).get(model, {})
+        prices = self._prices(model)
         return round((seconds / 60.0) * float(prices.get("audio_per_minute", 0)), 8)
 
     def transcription_cost(
@@ -62,14 +97,14 @@ class CostCalculator:
         model is token-priced, falling back to the duration estimate only if
         the provider ever omits usage for such a model.
         """
-        prices = self.data.get("models", {}).get(model, {})
+        prices = self._prices(model)
         strategy = prices.get("pricing_strategy", "duration_minutes")
         if strategy == "tokens" and (input_tokens or output_tokens):
             return self.token_cost(model, input_tokens=input_tokens, output_tokens=output_tokens)
         return self.audio_cost(model, seconds)
 
     def embedding_cost(self, model: str, input_tokens: int) -> float:
-        prices = self.data.get("models", {}).get(model, {})
+        prices = self._prices(model)
         return round(input_tokens * float(prices.get("input_per_million", 0)) / 1_000_000, 8)
 
     def max_generation_cost(

@@ -27,6 +27,7 @@ from app.services.backend_client import BackendClient
 from app.services.generation import StructuredGenerationService
 from app.services.job_recovery import ensure_result_delivery
 from app.services.job_state_machine import TERMINAL_JOB_STATES, JobStateMachine
+from app.services.provider_budget import ProviderBudgetService
 from app.services.result_cache import ResultCacheService, cache_hit_metadata, compute_fingerprint
 from app.services.routing_config import get_routing_config
 from app.services.source_ingestion import SourceIngestionService
@@ -278,6 +279,15 @@ async def process_job(job_id: str) -> None:
                 await ensure_result_delivery(session, job)
                 await session.commit()
                 AI_REQUESTS.labels(job.task_type.value, "failed").inc()
+        # Whatever the pipeline was doing has fully stopped by now; any budget
+        # hold it still has outstanding (e.g. a call cancelled between
+        # reserving and settling) will never be settled, so give it back
+        # instead of waiting for the stale-job sweep. No-op when none remain.
+        try:
+            async with AsyncSessionLocal() as session:
+                await ProviderBudgetService(session).release_orphaned_holds(uuid.UUID(job_id))
+        except Exception:
+            logger.exception("ai_job_failed_hold_release_failed", job_id=job_id)
         raise
     finally:
         await backend.aclose()

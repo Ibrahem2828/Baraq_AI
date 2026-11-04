@@ -15,6 +15,7 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 KNOWN_CHARACTERS = ("fahes", "khota", "rasheed", "kholasa", "sada")
 
 MIN_HMAC_SECRET_LENGTH = 32
+PLACEHOLDER_HMAC_SECRETS = frozenset({"", "change-me", "local-development-key-not-for-production"})
 
 
 class Settings(BaseSettings):
@@ -166,6 +167,11 @@ class Settings(BaseSettings):
     openai_primary_weight: int = 80
     openai_secondary_weight: int = 20
     provider_max_retries: int = 2
+    # Exponential backoff between retries of the same provider call:
+    # delay = min(max, base * 2**retry_index), then full jitter (uniform in
+    # [delay/2, delay]) so concurrent jobs do not retry in lockstep.
+    provider_retry_backoff_base_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
+    provider_retry_backoff_max_seconds: float = Field(default=20.0, ge=0.0, le=300.0)
     provider_cooldown_seconds: int = 90
     provider_circuit_failure_threshold: int = 5
 
@@ -179,7 +185,14 @@ class Settings(BaseSettings):
 
     max_source_file_bytes: int = 50 * 1024 * 1024
     max_audio_file_bytes: int = 200 * 1024 * 1024
+    # Hard ceiling on a recording's duration. Enforced before any provider
+    # spend (see app/pipelines/sada.py), and also the per-call budget
+    # reservation ceiling.
     max_audio_seconds: int = 7200
+    # Most chunks one recording may be split into. The default is
+    # ceil(max_audio_seconds / sada_chunk_target_seconds) = 12 plus headroom
+    # for chunks that silence snapping makes shorter than the target.
+    max_audio_chunks: int = Field(default=16, ge=1, le=500)
     max_request_text_chars: int = 100000
     # Blueprint 02_AI_PLATFORM.md §3.1 (Layer 0 Trust Gate): every inbound
     # request body must be checked against a size limit before any AI
@@ -272,7 +285,32 @@ class Settings(BaseSettings):
         value = "/" + value.strip("/")
         return value.rstrip("/")
 
+    @property
+    def allows_default_hmac_key(self) -> bool:
+        """Only a local development or test process that never reaches a live
+        provider may run with the public placeholder HMAC key. Any other
+        combination (staging, production, or any environment with live
+        providers) needs an explicit, non-default key. The local Lab runtime
+        never serves HMAC-signed traffic, so it is exempt in development/test
+        (production already rejects the Lab outright)."""
+        if self.app_env not in {"development", "test"}:
+            return False
+        return self.provider_mode == "mock" or self.baraq_runtime_mode == "lab"
+
+    def validate_hmac_key_policy(self) -> None:
+        if self.allows_default_hmac_key:
+            return
+        keys = self.hmac_keyring
+        if self.baraq_hmac_current_key_id not in keys:
+            raise ValueError("BARAQ_HMAC_CURRENT_KEY_ID must name a key in BARAQ_HMAC_KEYS_JSON")
+        if any(value in PLACEHOLDER_HMAC_SECRETS for value in keys.values()):
+            raise ValueError(
+                "BARAQ_HMAC_KEYS_JSON still contains a placeholder/default key; set explicit "
+                f"secrets for APP_ENV={self.app_env} with PROVIDER_MODE={self.provider_mode}"
+            )
+
     def validate_production(self) -> None:
+        self.validate_hmac_key_policy()
         if self.app_env != "production":
             return
         if self.baraq_runtime_mode == "lab":
@@ -306,8 +344,7 @@ class Settings(BaseSettings):
             raise ValueError(f"Required in production but not set: {', '.join(unset)}")
         keys = self.hmac_keyring
         if self.baraq_hmac_current_key_id not in keys or any(
-            value in {"", "change-me", "local-development-key-not-for-production"}
-            for value in keys.values()
+            value in PLACEHOLDER_HMAC_SECRETS for value in keys.values()
         ):
             raise ValueError("BARAQ_HMAC_KEYS_JSON must contain non-placeholder production keys")
         if any(len(value) < MIN_HMAC_SECRET_LENGTH for value in keys.values()):

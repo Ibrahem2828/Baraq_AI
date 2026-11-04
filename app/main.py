@@ -29,10 +29,15 @@ from app.lab.jobs import LocalJobManager
 from app.lab.providers import build_lab_provider
 from app.lab.storage import LabStorage
 from app.schemas.common import APIEnvelope, APIError
+from app.services.pricing_guard import validate_pricing_coverage
 
 settings = get_settings()
 configure_logging()
 logger = get_logger(__name__)
+if settings.baraq_runtime_mode == "service":
+    # Fail the process at startup (not on the first paid call) if a routed
+    # model has no price in pricing.yaml. No-op for test/mock/replay.
+    validate_pricing_coverage(settings)
 
 if settings.sentry_dsn:
     sentry_sdk.init(

@@ -5,9 +5,13 @@ from celery.signals import worker_process_init, worker_process_shutdown
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.services.pricing_guard import validate_pricing_coverage
 from app.workers.async_runner import close_runner, get_runner
 
 settings = get_settings()
+# Same guarantee as the API process: a worker must not start with a routed
+# model that has no price (no-op for test/mock/replay).
+validate_pricing_coverage(settings)
 logger = get_logger(__name__)
 
 

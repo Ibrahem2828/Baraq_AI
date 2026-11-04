@@ -17,10 +17,26 @@ production images must install.
 from __future__ import annotations
 
 import io
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from pydub import AudioSegment
 from pydub.silence import detect_silence
+
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+# Speech-to-text needs nothing more than 16 kHz mono. Decoding to it directly
+# keeps a long compressed recording from being expanded to full-rate stereo
+# PCM in RAM (2 h of 44.1 kHz stereo is ~1.3 GB; as 16 kHz mono ~230 MB), and
+# keeps each exported WAV chunk well under the provider's upload cap.
+TARGET_SAMPLE_RATE_HZ = 16_000
+TARGET_CHANNELS = 1
+FFMPEG_DECODE_TIMEOUT_SECONDS = 1200
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +136,48 @@ def audio_upload_filename(mime_type: str, *, stem: str = "audio") -> str:
     return f"{stem}.{_pydub_format_for(mime_type) or 'wav'}"
 
 
+def _decode_mono_16k_with_ffmpeg(content: bytes, fmt: str | None) -> AudioSegment | None:
+    """ffmpeg-side decode straight to 16 kHz mono 16-bit WAV, or None if
+    ffmpeg is missing/fails (the caller then falls back to pydub)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / f"in.{fmt or 'bin'}"
+        target = Path(tmp) / "out.wav"
+        source.write_bytes(content)
+        try:
+            completed = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(source),
+                    "-vn",
+                    "-ac",
+                    str(TARGET_CHANNELS),
+                    "-ar",
+                    str(TARGET_SAMPLE_RATE_HZ),
+                    "-acodec",
+                    "pcm_s16le",
+                    "-f",
+                    "wav",
+                    str(target),
+                ],
+                capture_output=True,
+                timeout=FFMPEG_DECODE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if completed.returncode != 0 or not target.exists():
+                return None
+            return AudioSegment.from_wav(str(target))
+        except Exception:
+            logger.warning("audio_ffmpeg_decode_failed", exc_info=True)
+            return None
+
+
 class AudioChunker:
     """Thin pydub adapter: decode once, detect silences once, export each
     planned chunk as WAV bytes (OpenAI's transcription API infers format
@@ -136,7 +194,17 @@ class AudioChunker:
         self.silence_thresh_dbfs = silence_thresh_dbfs
 
     def load(self, content: bytes, *, mime_type: str) -> AudioSegment:
-        return AudioSegment.from_file(io.BytesIO(content), format=_pydub_format_for(mime_type))
+        """Decode to 16 kHz mono. Compressed formats are downmixed/resampled
+        by ffmpeg itself (never materialised at the source rate); anything
+        that path cannot handle falls back to pydub's own decode, which is
+        then downmixed in memory."""
+        fmt = _pydub_format_for(mime_type)
+        audio: AudioSegment | None = None
+        if fmt not in (None, "wav"):
+            audio = _decode_mono_16k_with_ffmpeg(content, fmt)
+        if audio is None:
+            audio = AudioSegment.from_file(io.BytesIO(content), format=fmt)
+        return audio.set_channels(TARGET_CHANNELS).set_frame_rate(TARGET_SAMPLE_RATE_HZ)
 
     def detect_silences(self, audio: AudioSegment) -> list[tuple[int, int]]:
         intervals = detect_silence(

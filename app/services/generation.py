@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from typing import Any
 
@@ -8,6 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError, ProviderError
+from app.core.retry import RandomFn, SleepFn, backoff_delay
 from app.core.telemetry import AI_COST_USD, AI_PROVIDER_ATTEMPTS, AI_PROVIDER_LATENCY
 from app.models.ai_job import AIJob, ProviderAttempt
 from app.models.enums import ProviderAttemptStatus
@@ -21,10 +23,20 @@ from app.services.routing_config import TaskRouting
 
 
 class StructuredGenerationService:
-    def __init__(self, *, session: AsyncSession, router: ProviderRouter) -> None:
+    def __init__(
+        self,
+        *,
+        session: AsyncSession,
+        router: ProviderRouter,
+        sleep: SleepFn = asyncio.sleep,
+        rng: RandomFn = random.random,
+    ) -> None:
         self.session = session
         self.router = router
         self.budget = ProviderBudgetService(session)
+        # Injected so tests exercise the backoff schedule without sleeping.
+        self._sleep = sleep
+        self._rng = rng
 
     async def generate(
         self,
@@ -56,7 +68,20 @@ class StructuredGenerationService:
                 estimated_input_tokens=estimate_tokens(prompt.system_prompt + user_input),
                 max_output_tokens=candidate.max_output_tokens,
             )
-            for _ in range(max(1, self.router.settings.provider_max_retries + 1)):
+            for retry_index in range(max(1, self.router.settings.provider_max_retries + 1)):
+                if retry_index > 0:
+                    # Only reached after a retryable failure on this same
+                    # candidate (whose reservation was already released):
+                    # back off before spending on it again.
+                    settings = self.router.settings
+                    await self._sleep(
+                        backoff_delay(
+                            retry_index - 1,
+                            base_seconds=settings.provider_retry_backoff_base_seconds,
+                            max_seconds=settings.provider_retry_backoff_max_seconds,
+                            rng=self._rng,
+                        )
+                    )
                 reservation = await self.budget.reserve(candidate.account_id, max_call_cost, job.id)
                 if not reservation.granted:
                     # Budget for this account is exhausted -- stop retrying it
@@ -138,7 +163,11 @@ class StructuredGenerationService:
                         candidate.account_id.value, candidate.model, "failed"
                     ).inc()
                     last_error = exc
-                    if exc.retryable and job.allow_fallback:
+                    if exc.retryable:
+                        # Retried on this same candidate (bounded by
+                        # provider_max_retries) whether or not fallback is
+                        # allowed; once exhausted, the next candidate (if
+                        # fallback is on) or the final error below.
                         await self.router.circuit.record_failure(candidate.account_id)
                         continue
                     if exc.code == "output_validation_failed" and job.allow_fallback:
@@ -159,9 +188,7 @@ class StructuredGenerationService:
                     await self.session.flush()
                     await self.router.circuit.record_failure(candidate.account_id)
                     last_error = exc
-                    if job.allow_fallback:
-                        continue
-                    raise
+                    continue
                 finally:
                     await self.session.commit()
         if isinstance(last_error, AppError):

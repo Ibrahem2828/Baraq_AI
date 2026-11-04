@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import random
 import time
 import uuid
 from typing import Any
@@ -17,9 +19,12 @@ from app.audio.chunking import (
     plan_chunk_boundaries,
 )
 from app.audio.merge import merge_chunk_segments
+from app.audio.probe import probe_duration_seconds
 from app.core.config import Settings, get_settings
-from app.core.errors import ProviderError, ValidationFailure
+from app.core.errors import AppError, ProviderError, ValidationFailure
+from app.core.logging import get_logger
 from app.core.profanity import redact_model_list, redact_profanity
+from app.core.retry import RandomFn, SleepFn, backoff_delay
 from app.core.security_flags import suspicious_source_flags
 from app.db.session import AsyncSessionLocal
 from app.models.ai_job import ProviderAttempt
@@ -40,6 +45,8 @@ from app.services.provider_budget import ProviderBudgetService
 from app.services.routing_config import get_routing_config
 from app.utils.hash import sha256_bytes
 
+logger = get_logger(__name__)
+
 
 def _transcription_as_provider_result(transcription: TranscriptionResult) -> ProviderResult:
     """Wrap a transcription call's usage/cost as a ProviderResult -- used
@@ -59,11 +66,42 @@ def _transcription_as_provider_result(transcription: TranscriptionResult) -> Pro
     )
 
 
+def _reject_over_long_audio(duration_seconds: float, settings: Settings) -> None:
+    if duration_seconds > settings.max_audio_seconds:
+        raise ValidationFailure(
+            f"Audio is {duration_seconds / 60:.0f} minutes long; the limit is "
+            f"{settings.max_audio_seconds // 60} minutes",
+            code="audio_too_long",
+            details={
+                "duration_seconds": round(duration_seconds, 1),
+                "max_audio_seconds": settings.max_audio_seconds,
+            },
+        )
+
+
+def _reject_too_many_chunks(chunk_count: int, settings: Settings) -> None:
+    if chunk_count > settings.max_audio_chunks:
+        raise ValidationFailure(
+            f"Audio would need {chunk_count} transcription chunks; the limit is "
+            f"{settings.max_audio_chunks}",
+            code="audio_too_many_chunks",
+            details={"chunks": chunk_count, "max_audio_chunks": settings.max_audio_chunks},
+        )
+
+
 def _normalize_literal_transcript(text: str) -> str:
     """Whitespace-only normalization for cleanup_level="literal": collapses
     runs of spaces/tabs/newlines, changes no words. No LLM call is made for
     this level (spec: STT -> normalized transcript -> return)."""
     return " ".join(text.split())
+
+
+async def _release_quietly(
+    budget: ProviderBudgetService, reservation: Any, session: AsyncSession, *, release: bool
+) -> None:
+    if release:
+        await budget.release(reservation)
+    await session.commit()
 
 
 async def _transcribe_with_retry(
@@ -82,6 +120,8 @@ async def _transcribe_with_retry(
     job_id: uuid.UUID,
     request_id: str,
     attempt_number_base: int,
+    sleep: SleepFn = asyncio.sleep,
+    rng: RandomFn = random.random,
 ) -> TranscriptionResult:
     """One provider-candidate fallback/retry loop for a single transcription
     call. Extracted so both the plain (unchunked) path and each independent
@@ -102,7 +142,9 @@ async def _transcribe_with_retry(
     """
     transcription: TranscriptionResult | None = None
     last_error: Exception | None = None
-    for number, candidate in enumerate(candidates, start=1):
+    max_retries = max(0, settings.provider_max_retries)
+    attempt_seq = 0
+    for candidate in candidates:
         if candidate.instance is None:
             continue
         model = transcription_model_for(settings, candidate.provider)
@@ -114,65 +156,116 @@ async def _transcribe_with_retry(
         max_call_cost = get_cost_calculator().max_transcription_cost(
             model, max_seconds=settings.max_audio_seconds
         )
-        reservation = await budget.reserve(candidate.account_id, max_call_cost, job_id)
-        if not reservation.granted:
-            continue
-        attempt = ProviderAttempt(
-            job_id=job_id,
-            attempt_number=attempt_number_base + number,
-            provider_account=candidate.account_id,
-            model_name=model,
-            request_id=request_id,
-            status=ProviderAttemptStatus.STARTED,
-        )
-        session.add(attempt)
-        await session.flush()
-        # RC2 transaction-hygiene fix: commit the STARTED attempt row now,
-        # before the external transcription call below. Without this, the
-        # transaction flush() opened stayed open -- idle in transaction --
-        # for the full duration of the transcription call, which for a real
-        # audio file is easily tens of seconds to a few minutes (consistent
-        # with production's observed ~4m55s open transactions). Mirrors the
-        # short-transaction pattern ProviderBudgetService.reserve/
-        # commit_actual/release already use for exactly this reason (see
-        # their docstrings in app/services/provider_budget.py). `attempt`
-        # stays fully usable after this commit -- AsyncSessionLocal's
-        # factory sets expire_on_commit=False.
-        await session.commit()
-        started = time.perf_counter()
-        try:
-            transcription = await candidate.instance.transcribe(
-                model=model,
-                filename=filename,
-                content=content,
-                language=language,
-                prompt=prompt,
-                diarize=diarize,
-            )
-            attempt.status = ProviderAttemptStatus.SUCCEEDED
-            attempt.provider_response_id = transcription.response_id
-            attempt.latency_ms = transcription.latency_ms
-            attempt.input_tokens = transcription.usage.input_tokens
-            attempt.output_tokens = transcription.usage.output_tokens
-            attempt.estimated_cost_usd = transcription.estimated_cost_usd
-            await circuit.record_success(candidate.account_id)
-            await budget.commit_actual(
-                reservation, _transcription_as_provider_result(transcription)
-            )
-            await session.commit()
-            break
-        except Exception as exc:
-            last_error = exc
-            attempt.status = ProviderAttemptStatus.FAILED
-            attempt.error_code = exc.__class__.__name__
-            attempt.error_message = str(exc)[:4000]
-            attempt.retryable = True
-            attempt.latency_ms = int((time.perf_counter() - started) * 1000)
-            await budget.release(reservation)
-            await circuit.record_failure(candidate.account_id)
-            await session.commit()
-            if not allow_fallback:
+        failed_after_call = False
+        # Bounded same-candidate retry of retryable failures (the budget
+        # hold of the failed try is released before backing off), then the
+        # next candidate if fallback is allowed.
+        for retry_index in range(max_retries + 1):
+            if retry_index > 0:
+                await sleep(
+                    backoff_delay(
+                        retry_index - 1,
+                        base_seconds=settings.provider_retry_backoff_base_seconds,
+                        max_seconds=settings.provider_retry_backoff_max_seconds,
+                        rng=rng,
+                    )
+                )
+            reservation = await budget.reserve(candidate.account_id, max_call_cost, job_id)
+            if not reservation.granted:
                 break
+            try:
+                attempt_seq += 1
+                attempt = ProviderAttempt(
+                    job_id=job_id,
+                    attempt_number=attempt_number_base + attempt_seq,
+                    provider_account=candidate.account_id,
+                    model_name=model,
+                    request_id=request_id,
+                    status=ProviderAttemptStatus.STARTED,
+                )
+                session.add(attempt)
+                await session.flush()
+                # RC2 transaction-hygiene fix: commit the STARTED attempt row now,
+                # before the external transcription call below. Without this, the
+                # transaction flush() opened stayed open -- idle in transaction --
+                # for the full duration of the transcription call, which for a real
+                # audio file is easily tens of seconds to a few minutes (consistent
+                # with production's observed ~4m55s open transactions). Mirrors the
+                # short-transaction pattern ProviderBudgetService.reserve/
+                # commit_actual/release already use for exactly this reason (see
+                # their docstrings in app/services/provider_budget.py). `attempt`
+                # stays fully usable after this commit -- AsyncSessionLocal's
+                # factory sets expire_on_commit=False.
+                await session.commit()
+            except BaseException:
+                # Cancelled (a sibling chunk failed) or the bookkeeping DB
+                # write failed after the hold was granted: no provider call
+                # was made, so give the hold back before unwinding.
+                await asyncio.shield(budget.release(reservation))
+                raise
+            started = time.perf_counter()
+            settled = False  # the hold was converted to real spend by commit_actual
+            try:
+                result = await candidate.instance.transcribe(
+                    model=model,
+                    filename=filename,
+                    content=content,
+                    language=language,
+                    prompt=prompt,
+                    diarize=diarize,
+                )
+                attempt.status = ProviderAttemptStatus.SUCCEEDED
+                attempt.provider_response_id = result.response_id
+                attempt.latency_ms = result.latency_ms
+                attempt.input_tokens = result.usage.input_tokens
+                attempt.output_tokens = result.usage.output_tokens
+                attempt.estimated_cost_usd = result.estimated_cost_usd
+                await circuit.record_success(candidate.account_id)
+                await budget.commit_actual(
+                    reservation, _transcription_as_provider_result(result)
+                )
+                settled = True
+                await session.commit()
+                transcription = result
+                break
+            except asyncio.CancelledError:
+                # A sibling chunk failed (or the job was cancelled) while this
+                # call was in flight. Its real cost is unknowable, but the
+                # budget hold must not outlive the call: give it back, then
+                # keep unwinding. Shielded so a second cancel cannot strand it.
+                attempt.status = ProviderAttemptStatus.FAILED
+                attempt.error_code = "cancelled"
+                attempt.error_message = "Cancelled before the provider call completed"
+                attempt.retryable = False
+                attempt.latency_ms = int((time.perf_counter() - started) * 1000)
+                try:
+                    await asyncio.shield(
+                        _release_quietly(budget, reservation, session, release=not settled)
+                    )
+                except Exception:
+                    logger.exception("sada_cancelled_release_failed", job_id=str(job_id))
+                raise
+            except Exception as exc:
+                last_error = exc
+                retryable = exc.retryable if isinstance(exc, AppError) else True
+                attempt.status = ProviderAttemptStatus.FAILED
+                attempt.error_code = (
+                    exc.code if isinstance(exc, AppError) else exc.__class__.__name__
+                )
+                attempt.error_message = str(exc)[:4000]
+                attempt.retryable = retryable
+                attempt.latency_ms = int((time.perf_counter() - started) * 1000)
+                if not settled:
+                    await budget.release(reservation)
+                await circuit.record_failure(candidate.account_id)
+                await session.commit()
+                failed_after_call = True
+                if not retryable:
+                    break
+        if transcription is not None:
+            break
+        if failed_after_call and not allow_fallback:
+            break
     if transcription is None:
         raise ProviderError(
             "All transcription provider accounts failed",
@@ -228,9 +321,34 @@ def _whole_chunk_segment(result: TranscriptionResult, plan: ChunkPlan) -> list[T
     ]
 
 
+def _first_failure(group: BaseExceptionGroup[BaseException]) -> BaseException:
+    """The exception to surface from a failed chunk TaskGroup: the first
+    AppError (it carries the job's error_code), else the first leaf."""
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [group]
+    while pending:
+        current = pending.pop(0)
+        if isinstance(current, BaseExceptionGroup):
+            pending[:0] = list(current.exceptions)
+        else:
+            leaves.append(current)
+    non_cancel = [leaf for leaf in leaves if not isinstance(leaf, asyncio.CancelledError)]
+    for leaf in non_cancel:
+        if isinstance(leaf, AppError):
+            return leaf
+    return (non_cancel or leaves)[0]
+
+
 class SadaPipeline(AIPipeline):
     knowledge_policy = KnowledgePolicy.TRANSCRIPT_PRESERVATION
     version = "3"
+
+    def __init__(
+        self, *, sleep: SleepFn = asyncio.sleep, rng: RandomFn = random.random
+    ) -> None:
+        # Injected so tests drive the retry backoff without sleeping.
+        self._sleep = sleep
+        self._rng = rng
 
     async def execute(self, context: PipelineContext) -> PipelineResult:
         settings = get_settings()
@@ -258,6 +376,16 @@ class SadaPipeline(AIPipeline):
         if sha256_bytes(content) != manifest.content_sha256:
             raise ValidationFailure("Audio checksum mismatch", code="source_checksum_mismatch")
 
+        # Enforce the duration ceiling from container metadata alone, before
+        # anything is decoded, a provider is routed to, or any budget is
+        # reserved. A multi-hour low-bitrate file fits well inside
+        # max_audio_file_bytes, so the byte limit above cannot catch it.
+        probed_seconds = await asyncio.to_thread(
+            probe_duration_seconds, content, manifest.mime_type
+        )
+        if probed_seconds is not None:
+            _reject_over_long_audio(probed_seconds, settings)
+
         candidates = await context.generation.router.candidates_for_capability(
             Capability.TRANSCRIPTION,
             f"{context.job.id}:sada:transcription",
@@ -266,8 +394,14 @@ class SadaPipeline(AIPipeline):
         known_terms_prompt = "مصطلحات تعليمية متوقعة: " + "، ".join(request.known_terms[:100])
         existing_attempt_count = len(context.job.attempts)
 
-        chunking = self._plan_chunks_if_long(
-            content=content, manifest_mime_type=manifest.mime_type, settings=settings
+        # Decoding and silence detection are CPU-bound; keep them off the
+        # worker's persistent event loop.
+        chunking = await asyncio.to_thread(
+            self._plan_chunks_if_long,
+            content=content,
+            manifest_mime_type=manifest.mime_type,
+            settings=settings,
+            probed_seconds=probed_seconds,
         )
 
         if chunking is None:
@@ -286,6 +420,8 @@ class SadaPipeline(AIPipeline):
                 job_id=context.job.id,
                 request_id=context.job.request_id,
                 attempt_number_base=existing_attempt_count,
+                sleep=self._sleep,
+                rng=self._rng,
             )
             full_text = transcription.text
             normalized_segments = _normalize_segments(transcription.segments)
@@ -398,12 +534,29 @@ class SadaPipeline(AIPipeline):
 
     @staticmethod
     def _plan_chunks_if_long(
-        *, content: bytes, manifest_mime_type: str, settings: Settings
+        *,
+        content: bytes,
+        manifest_mime_type: str,
+        settings: Settings,
+        probed_seconds: float | None = None,
     ) -> tuple[AudioSegment, AudioChunker, list[ChunkPlan]] | None:
         """None means "use the existing single-call path" -- either the
         recording is short enough, or duration couldn't be probed (an
         unsupported/undecodable format) and falling back to one whole-file
-        call is safer than failing the job outright."""
+        call is safer than failing the job outright.
+
+        Raises ValidationFailure (audio_too_long / audio_too_many_chunks)
+        when the recording exceeds the configured limits -- always before any
+        chunk is dispatched."""
+        if probed_seconds is not None and probed_seconds > settings.sada_chunk_threshold_seconds:
+            # Cheapest possible bound on the chunk count, before decoding:
+            # each cut snaps to within the search window of the target, so no
+            # chunk is longer than target + window.
+            longest_chunk = (
+                settings.sada_chunk_target_seconds
+                + settings.sada_chunk_silence_search_window_seconds
+            )
+            _reject_too_many_chunks(math.ceil(probed_seconds / longest_chunk), settings)
         chunker = AudioChunker(
             min_silence_len_ms=settings.sada_chunk_min_silence_len_ms,
             silence_thresh_dbfs=settings.sada_chunk_silence_thresh_dbfs,
@@ -413,6 +566,9 @@ class SadaPipeline(AIPipeline):
         except Exception:
             return None
         duration_ms = len(audio)
+        # Authoritative duration, from the decoded samples (the metadata probe
+        # can be absent or imprecise, e.g. VBR mp3 without a length header).
+        _reject_over_long_audio(duration_ms / 1000, settings)
         if duration_ms <= settings.sada_chunk_threshold_seconds * 1000:
             return None
         silences = chunker.detect_silences(audio)
@@ -425,6 +581,7 @@ class SadaPipeline(AIPipeline):
         chunk_plans = chunks_from_boundaries(
             boundaries=boundaries, overlap_ms=settings.sada_chunk_overlap_seconds * 1000
         )
+        _reject_too_many_chunks(len(chunk_plans), settings)
         return audio, chunker, chunk_plans
 
     async def _transcribe_chunked(
@@ -473,6 +630,8 @@ class SadaPipeline(AIPipeline):
                     # Chunk-scoped, collision-free without any shared
                     # counter: concurrent chunks never need to coordinate.
                     attempt_number_base=existing_attempt_count + plan.index * 100,
+                    sleep=self._sleep,
+                    rng=self._rng,
                 )
             async with progress_lock:
                 completed += 1
@@ -481,7 +640,17 @@ class SadaPipeline(AIPipeline):
                 )
             return result
 
-        chunk_results = await asyncio.gather(*(_run_chunk(plan) for plan in chunk_plans))
+        # Structured concurrency: the first failing chunk cancels every
+        # sibling, and the group only exits once all of them have finished
+        # unwinding (each releases its own budget hold on cancellation). So by
+        # the time the job is marked FAILED nothing is still running, spending
+        # money, or touching the job's (by then closed) session.
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(_run_chunk(plan)) for plan in chunk_plans]
+        except BaseExceptionGroup as failure:
+            raise _first_failure(failure) from failure
+        chunk_results = [task.result() for task in tasks]
         await self._update_progress(context, "جارٍ دمج النص")
 
         chunk_segment_lists = [
