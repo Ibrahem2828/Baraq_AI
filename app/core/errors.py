@@ -116,3 +116,10 @@ class RateLimitError(AppError):
             details=details or {},
             retryable=True,
         )
+
+
+class ServiceUnavailableError(AppError):
+    """A required safety dependency is unavailable; callers may retry safely."""
+
+    def __init__(self, message: str, *, code: str = "service_unavailable") -> None:
+        super().__init__(message, code, 503, None, True)

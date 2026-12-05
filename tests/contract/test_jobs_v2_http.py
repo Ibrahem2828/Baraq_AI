@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Generator
 from datetime import UTC, datetime
@@ -7,17 +8,28 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from redis.exceptions import RedisError
 
 import app.api.dependencies as dependencies
 from app.api.dependencies import require_django_service
 from app.core.config import get_settings
 from app.core.errors import NotFoundError
+from app.core.redis import get_redis
 from app.core.security import AuthenticatedDjangoService, make_service_signature
 from app.db.session import get_db_session
 from app.main import app
 from app.models.enums import Character, JobStatus, TaskType
 from app.schemas.jobs import JobCreateRequest
 from app.services.job_service import JobService
+
+
+class _RateLimitRedis:
+    def __init__(self) -> None:
+        self.count = 0
+
+    async def eval(self, _script: str, _numkeys: int, _key: str, _ttl: int) -> int:
+        self.count += 1
+        return self.count
 
 
 @pytest.fixture
@@ -60,6 +72,11 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]
     monkeypatch.setattr(JobService, "existing_idempotency_result", fake_existing_idempotency_result)
     app.dependency_overrides[require_django_service] = authenticated_django
     app.dependency_overrides[get_db_session] = fake_session
+
+    async def fake_rate_limit_redis() -> _RateLimitRedis:
+        return _RateLimitRedis()
+
+    app.dependency_overrides[get_redis] = fake_rate_limit_redis
     with TestClient(app, base_url="http://localhost") as test_client:
         yield test_client
     app.dependency_overrides.clear()
@@ -87,6 +104,56 @@ def test_v2_job_endpoint_accepts_the_documented_contract(client: TestClient) -> 
     assert payload["success"] is True
     assert payload["data"]["job_id"] == "00000000-0000-0000-0000-000000000010"
     assert payload["data"]["status"] == "queued"
+
+
+def test_v2_job_endpoint_fails_closed_when_rate_limit_redis_is_unavailable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class BrokenRedis:
+        async def eval(self, *_: object) -> int:
+            raise RedisError("synthetic Redis outage")
+
+    async def unavailable_redis() -> BrokenRedis:
+        return BrokenRedis()
+
+    async def must_not_create_job(self: JobService, **_: object) -> None:
+        raise AssertionError("job creation must not run when admission control is unavailable")
+
+    app.dependency_overrides[get_redis] = unavailable_redis
+    monkeypatch.setattr(JobService, "create_job", must_not_create_job)
+    response = client.post("/api/ai/v1/jobs", json=valid_v2_payload())
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "rate_limit_unavailable"
+
+
+def test_v2_job_endpoint_fails_closed_when_hmac_nonce_redis_is_unavailable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class BrokenRedis:
+        async def set(self, *_: object, **__: object) -> bool:
+            raise RedisError("synthetic Redis outage")
+
+    async def must_not_create_job(self: JobService, **_: object) -> None:
+        raise AssertionError("job creation must not run when replay protection is unavailable")
+
+    payload = valid_v2_payload()
+    body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    headers = make_service_signature(
+        method="POST",
+        target="/api/ai/v1/jobs",
+        body=body,
+        service="baraq-django",
+        key_id=get_settings().baraq_hmac_current_key_id,
+        nonce="nonce-store-outage-contract-test-0001",
+    )
+    app.dependency_overrides.pop(require_django_service, None)
+    monkeypatch.setattr(dependencies, "get_redis", lambda: BrokenRedis())
+    monkeypatch.setattr(JobService, "create_job", must_not_create_job)
+    response = client.post("/api/ai/v1/jobs", content=body, headers=headers)
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "hmac_replay_store_unavailable"
 
 
 def test_v2_job_endpoint_rejects_extra_top_level_fields(client: TestClient) -> None:
@@ -202,9 +269,7 @@ def test_get_job_scopes_the_lookup_by_user_id(
         return _fake_job(client_job_id=client_job_id, status=JobStatus.QUEUED)
 
     monkeypatch.setattr(JobService, "get_job_by_client_id", fake_get_job_by_client_id)
-    response = client.get(
-        "/api/ai/v1/jobs/00000000-0000-0000-0000-000000000010?user_id=user-1"
-    )
+    response = client.get("/api/ai/v1/jobs/00000000-0000-0000-0000-000000000010?user_id=user-1")
     assert response.status_code == 200, response.text
     assert captured == {
         "client_job_id": "00000000-0000-0000-0000-000000000010",

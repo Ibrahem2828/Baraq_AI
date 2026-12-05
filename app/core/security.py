@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import time
 from collections.abc import Mapping
@@ -10,8 +11,12 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from redis.exceptions import RedisError
+
 from app.core.config import get_settings
-from app.core.errors import AuthenticationError
+from app.core.errors import AuthenticationError, ServiceUnavailableError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +197,14 @@ async def verify_and_consume_service_signature(
     normalized_headers = {key.lower(): value for key, value in headers.items()}
     nonce = normalized_headers["x-baraq-nonce"]
     key = f"baraq:hmac:nonce:{authenticated.service_id}:{nonce}"
-    accepted = await redis.set(key, "1", nx=True, ex=get_settings().hmac_nonce_ttl_seconds)
+    try:
+        accepted = await redis.set(key, "1", nx=True, ex=get_settings().hmac_nonce_ttl_seconds)
+    except RedisError as exc:
+        logger.warning("hmac_replay_store_unavailable failure_type=%s", type(exc).__name__)
+        raise ServiceUnavailableError(
+            "Internal request protection is temporarily unavailable.",
+            code="hmac_replay_store_unavailable",
+        ) from exc
     if not accepted:
         raise AuthenticationError("HMAC nonce was already used", code="replay_detected")
     return authenticated

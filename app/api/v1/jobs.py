@@ -5,6 +5,7 @@ from redis.exceptions import RedisError
 
 from app.api.dependencies import DbSession, DjangoService, IdempotencyKey, RedisClient
 from app.core.config import get_settings
+from app.core.errors import ServiceUnavailableError
 from app.core.logging import get_logger
 from app.core.rate_limit import enforce_rate_limit
 from app.models.ai_job import AIJob
@@ -83,11 +84,15 @@ async def create_job(
             key=f"user:{payload.user_id}",
             limit_per_minute=settings.ai_requests_per_minute,
         )
-    except RedisError:
-        # The rate limiter is a best-effort control on top of the budget and
-        # circuit-breaker safety nets that already gate every provider call;
-        # a Redis outage must not take down job creation with it.
-        logger.warning("ai_rate_limit_check_unavailable", user_id=payload.user_id)
+    except RedisError as exc:
+        # A paid job must not be accepted while its per-user admission control
+        # is unavailable. The durable provider budget is a separate ceiling,
+        # not a substitute for the request-rate guard.
+        logger.warning("ai_rate_limit_check_unavailable", failure_type=type(exc).__name__)
+        raise ServiceUnavailableError(
+            "AI request controls are temporarily unavailable.",
+            code="rate_limit_unavailable",
+        ) from exc
     request = payload.to_internal()
     JobService.ensure_character_enabled(request.task_type, settings.enabled_characters)
     # The contract trace is the canonical request identity across FastAPI,

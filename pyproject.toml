@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=75", "wheel"]
+requires = ["setuptools>=84.1", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -25,7 +25,12 @@ dependencies = [
   "openai>=1.70,<3.0",
   "google-genai>=1.2,<2.0",
   "httpx>=0.28,<1.0",
-  "PyJWT[crypto]>=2.10,<3.0",
+  "PyJWT[crypto]>=2.15.0,<3.0",
+  # Bound security-sensitive transitives to versions containing current fixes.
+  "certifi>=2026.10.18",
+  "dnspython>=2.9.2,<3.0",
+  "pyasn1>=0.6.5,<1.0",
+  "urllib3>=2.8.0,<3.0",
   # Keep the bundled OpenSSL fixes current. The release-audit gate found
   # advisories still affecting the 48/49 line, so a lower bound below 50
   # would allow a production image with a known vulnerable wheel.
@@ -33,7 +38,7 @@ dependencies = [
   "orjson>=3.10,<4.0",
   "PyYAML>=6.0,<7.0",
   "tenacity>=9.0,<10.0",
-  "pypdf>=5.1,<7.0",
+  "pypdf>=6.21.4,<7.0",
   "python-docx>=1.1,<2.0",
   "python-pptx>=1.0,<2.0",
   # python-pptx imports Pillow at runtime. Pin its security-fixed line here

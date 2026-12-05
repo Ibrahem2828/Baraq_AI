@@ -4,9 +4,10 @@ import time
 from collections.abc import Callable, Generator
 
 import pytest
+from redis.exceptions import RedisError
 
 from app.core.config import get_settings
-from app.core.errors import AuthenticationError
+from app.core.errors import AuthenticationError, ServiceUnavailableError
 from app.core.security import (
     canonical_request,
     canonical_request_target,
@@ -190,3 +191,31 @@ async def test_hmac_v2_rejects_a_reused_nonce() -> None:
             redis=redis,
         )
     assert replay.value.code == "replay_detected"
+
+
+@pytest.mark.asyncio
+async def test_hmac_v2_fails_closed_when_the_nonce_store_is_unavailable() -> None:
+    class BrokenRedis:
+        async def set(self, *_: object, **__: object) -> bool:
+            raise RedisError("synthetic Redis outage")
+
+    headers = make_service_signature(
+        method="POST",
+        target="/api/ai/v1/jobs?a=1",
+        body=b'{"a":1}',
+        timestamp=int(time.time()),
+        nonce="nonce-store-outage-test-0001",
+        service="baraq-django",
+        key_id="django-current",
+    )
+    with pytest.raises(ServiceUnavailableError) as error:
+        await verify_and_consume_service_signature(
+            method="POST",
+            target="/api/ai/v1/jobs?a=1",
+            body=b'{"a":1}',
+            headers=headers,
+            redis=BrokenRedis(),
+        )
+
+    assert error.value.status_code == 503
+    assert error.value.code == "hmac_replay_store_unavailable"

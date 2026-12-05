@@ -37,6 +37,23 @@ key from the keyring first.
   remove its candidate entry) in `config/model_routing.yaml` and redeploy --
   this is a config change, not a pipeline change (spec section 5).
 
+## Redis admission-control outage
+
+The authenticated job API uses a Redis Lua script to increment and expire its
+per-user fixed-window request counter atomically. If Redis fails, job creation
+returns HTTP 503 with `rate_limit_unavailable` before source lookup, database
+job creation, or provider work. The endpoint fails closed because provider
+budget limits are not a replacement for admission control. HMAC nonce replay
+protection also depends on Redis, so signed internal requests can fail before
+the rate-limit stage as well. If the nonce store is unavailable, the request
+returns HTTP 503 with `hmac_replay_store_unavailable`; this happens before the
+job route can create a job.
+
+Check Redis health, connection saturation, memory policy, and worker/API network
+reachability. Restore Redis before retrying through Django or the public client;
+do not replay a captured internal request because its HMAC nonce is single-use.
+Rate-limit keys expire automatically, so there is no manual counter cleanup.
+
 ## Stop a model/provider from routing
 
 Edit `config/model_routing.yaml`: remove or reorder the candidate for the
