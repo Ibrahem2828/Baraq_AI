@@ -28,6 +28,52 @@ from app.providers.base import (
 )
 from app.services.cost import get_cost_calculator
 
+# Gemini's thinking budget is a token count, not a named tier; a coarse
+# mapping keeps the router's tier vocabulary uniform.
+_THINKING_BUDGET = {"low": 0, "medium": 4096, "high": 16384}
+# Pro models cannot switch thinking off: the API rejects a budget below 128.
+_PRO_MIN_THINKING_BUDGET = 128
+
+
+def thinking_budget(model: str, reasoning_effort: str | None) -> int | None:
+    """The thinking budget to send for ``reasoning_effort`` on ``model``, or
+    None to leave the model default."""
+    if not reasoning_effort:
+        return None
+    budget = _THINKING_BUDGET.get(reasoning_effort)
+    if budget is None:
+        return None
+    if "-pro" in model:
+        return max(budget, _PRO_MIN_THINKING_BUDGET)
+    return budget
+
+
+def build_generation_config(
+    *,
+    model: str,
+    instructions: str,
+    output_model: type[BaseModel],
+    max_output_tokens: int,
+    reasoning_effort: str | None,
+) -> genai_types.GenerateContentConfig:
+    """The request config for a structured Gemini call.
+
+    No ``labels``: the client is built with an API key (Gemini Developer API),
+    and google-genai rejects ``labels`` there before any request is sent
+    ("labels parameter is not supported in Gemini API"), which failed every
+    Gemini call (audit AI-1, 2026-12-14). Labels exist only on Vertex AI.
+    """
+    config = genai_types.GenerateContentConfig(
+        system_instruction=instructions,
+        response_mime_type="application/json",
+        response_schema=output_model,
+        max_output_tokens=max_output_tokens,
+    )
+    budget = thinking_budget(model, reasoning_effort)
+    if budget is not None:
+        config.thinking_config = genai_types.ThinkingConfig(thinking_budget=budget)
+    return config
+
 
 class GeminiProvider(LLMProvider):
     account = ProviderAccount.GEMINI_PRIMARY
@@ -59,21 +105,15 @@ class GeminiProvider(LLMProvider):
         reasoning_effort: str | None,
         metadata: dict[str, str],
     ) -> ProviderResult:
-        del schema_name
+        del schema_name, metadata
         started = time.perf_counter()
-        config = genai_types.GenerateContentConfig(
-            system_instruction=instructions,
-            response_mime_type="application/json",
-            response_schema=output_model,
+        config = build_generation_config(
+            model=model,
+            instructions=instructions,
+            output_model=output_model,
             max_output_tokens=max_output_tokens,
-            labels=metadata,
+            reasoning_effort=reasoning_effort,
         )
-        if reasoning_effort:
-            # Gemini's thinking budget is a token count, not a named tier; a
-            # coarse mapping keeps the router's tier vocabulary uniform.
-            budget = {"low": 0, "medium": 4096, "high": 16384}.get(reasoning_effort)
-            if budget is not None:
-                config.thinking_config = genai_types.ThinkingConfig(thinking_budget=budget)
         try:
             response = await self._client.aio.models.generate_content(
                 model=model, contents=user_input, config=config

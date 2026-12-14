@@ -939,6 +939,17 @@
             ],
             "title": "Redis"
           },
+          "broker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Broker"
+          },
           "migrations": {
             "anyOf": [
               {

@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import json
-
 from app.core.errors import ValidationFailure
 from app.core.profanity import redact_model_list, redact_model_text
 from app.core.security_flags import suspicious_source_flags
 from app.pipelines.base import AIPipeline, PipelineContext, PipelineResult, require_project_id
-from app.pipelines.learner_request import learner_instructions
+from app.pipelines.learner_request import learner_instructions, task_parameters
 from app.pipelines.student_text import clean_student_text
 from app.prompts.registry import get_prompt_registry
 from app.rag.grounding import ClaimEvidenceValidator
@@ -68,7 +66,7 @@ class FahesPipeline(AIPipeline):
         context.job.prompt_version = prompt.version
         context.job.prompt_checksum = prompt.checksum
         user_input = prompt.render_user(
-            task_parameters=json.dumps(request.model_dump(mode="json"), ensure_ascii=False),
+            task_parameters=task_parameters(request),
             source_context=rag.text,
             learner_instructions=instructions_block,
         )

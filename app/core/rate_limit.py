@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable
+from typing import cast
 
 from redis.asyncio import Redis
 
@@ -30,7 +32,15 @@ async def enforce_rate_limit(
     redis_key = f"ai:ratelimit:{key}:{window}"
     # Keep INCR and first-write expiry atomic. Separate calls can leave one
     # immortal key per user/window if the connection drops between them.
-    current = await redis.eval(_FIXED_WINDOW_INCREMENT, 1, redis_key, window_seconds)
+    # redis-py types EVAL as returning ``Awaitable[str] | str`` and its args
+    # as text; Lua receives every ARGV as a string anyway. The script returns
+    # the INCR count, an integer reply.
+    current = int(
+        await cast(
+            "Awaitable[int]",
+            redis.eval(_FIXED_WINDOW_INCREMENT, 1, redis_key, str(window_seconds)),
+        )
+    )
     if current > limit_per_minute:
         raise RateLimitError(
             f"Rate limit exceeded: max {limit_per_minute} AI job requests per minute",

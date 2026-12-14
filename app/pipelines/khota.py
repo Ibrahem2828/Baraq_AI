@@ -7,7 +7,7 @@ from pydantic import ValidationError as PydanticValidationError
 from app.core.errors import AppError, ValidationFailure
 from app.core.security_flags import suspicious_source_flags
 from app.pipelines.base import AIPipeline, PipelineContext, PipelineResult, require_project_id
-from app.pipelines.learner_request import learner_instructions
+from app.pipelines.learner_request import learner_instructions, task_parameters
 from app.pipelines.student_text import clean_student_text, strip_source_labels
 from app.prompts.registry import get_prompt_registry
 from app.rag.grounding import ClaimEvidenceValidator
@@ -27,7 +27,9 @@ class KhotaPipeline(AIPipeline):
     async def execute(self, context: PipelineContext) -> PipelineResult:
         request = KhotaRequest.model_validate(context.job.request_payload)
         project_id = require_project_id(context.job)
-        learner = await context.backend.get_learner_context(user_id=context.job.user_id)
+        learner = await context.backend.get_learner_context(
+            user_id=context.job.user_id, project_id=project_id
+        )
         source_context = ""
         citations: list[Citation] = []
         suspicious = False
@@ -104,7 +106,7 @@ class KhotaPipeline(AIPipeline):
         context.job.prompt_version = prompt.version
         context.job.prompt_checksum = prompt.checksum
         user_input = prompt.render_user(
-            task_parameters=json.dumps(request.model_dump(mode="json"), ensure_ascii=False),
+            task_parameters=task_parameters(request),
             backend_constraints=json.dumps(constraints, ensure_ascii=False),
             priority_scores=json.dumps(scores, ensure_ascii=False),
             deterministic_plan=json.dumps(
