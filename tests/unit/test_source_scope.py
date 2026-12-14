@@ -247,7 +247,9 @@ class _Ingestion:
 
 
 class _Backend:
-    async def get_learner_context(self, *, user_id: str) -> LearnerContext:
+    async def get_learner_context(
+        self, *, user_id: str, project_id: str | None = None
+    ) -> LearnerContext:
         return LearnerContext(user_id=user_id, daily_study_minutes=60)
 
 
