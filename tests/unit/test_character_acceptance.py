@@ -141,17 +141,19 @@ async def test_fahes_is_grounded_in_the_selected_arabic_source(
     output = {
         "title": "اختبار آلية التحقق (مقتطفات من المصدر رقم 9)",
         "description": "اختبار مبني حصريًا على المصدر المحدد.",
-        "questions": [{
-            "question_type": "mcq",
-            # A leaked context label: the learner must never see it.
-            "question": "بحسب النص في S1، كم عدد مراحل آلية التحقق في برّاق؟",
-            "choices": ["سبع مراحل", "خمس مراحل"],
-            "correct_answer_index": 0,
-            "explanation": "يوضح المصدر أن آلية التحقق في برّاق تتكون من سبع مراحل مستقلة.",
-            "difficulty": "medium",
-            "topic": "آلية التحقق",
-            "source_references": [1],
-        }],
+        "questions": [
+            {
+                "question_type": "mcq",
+                # A leaked context label: the learner must never see it.
+                "question": "بحسب النص في S1، كم عدد مراحل آلية التحقق في برّاق؟",
+                "choices": ["سبع مراحل", "خمس مراحل"],
+                "correct_answer_index": 0,
+                "explanation": "يوضح المصدر أن آلية التحقق في برّاق تتكون من سبع مراحل مستقلة.",
+                "difficulty": "medium",
+                "topic": "آلية التحقق",
+                "source_references": [1],
+            }
+        ],
         "covered_topics": ["آلية التحقق"],
         "warnings": [],
         "citations": [],
@@ -176,19 +178,20 @@ async def test_fahes_is_grounded_in_the_selected_arabic_source(
     assert "سبع مراحل" in validated.questions[0].choices
     assert validated.citations[0].source_id == SOURCE_ID
     assert result.groundedness_score is not None and result.groundedness_score > 0
-    assert ingestion.calls == [{
-        "source_id": SOURCE_ID,
-        "user_id": "user-a",
-        "project_id": "project-a",
-        "expected_content_sha256": SOURCE_SHA,
-    }]
+    assert ingestion.calls == [
+        {
+            "source_id": SOURCE_ID,
+            "user_id": "user-a",
+            "project_id": "project-a",
+            "expected_content_sha256": SOURCE_SHA,
+        }
+    ]
     # No topic was given, so the whole selected source is in scope: it is
     # sampled evenly rather than ranked against a stand-in query (production
     # 2026-09-25: questions about a textbook's cover and table of contents).
     assert _Retriever.calls[0]["method"] == "retrieve_across"
     assert (
-        validated.questions[0].question
-        == "بحسب النص في المصدر، كم عدد مراحل آلية التحقق في برّاق؟"
+        validated.questions[0].question == "بحسب النص في المصدر، كم عدد مراحل آلية التحقق في برّاق؟"
     )
     assert validated.title == "اختبار آلية التحقق"
     # References stay intact for the backend; only learner text is cleaned.
@@ -205,8 +208,7 @@ async def test_kholasa_reuses_the_same_source_version_and_preserves_the_unique_f
         "title": "خلاصة آلية التحقق",
         "executive_summary": ARABIC_FACT + " ويعرض المصدر وظيفة كل مرحلة بوضوح.",
         "detailed_summary": (
-            ARABIC_FACT
-            + " وتعمل هذه المراحل بصورة متتابعة لضمان سلامة النتائج التعليمية."
+            ARABIC_FACT + " وتعمل هذه المراحل بصورة متتابعة لضمان سلامة النتائج التعليمية."
         ),
         "key_points": [ARABIC_FACT],
         "important_terms": ["آلية التحقق"],
@@ -276,14 +278,10 @@ async def test_khota_builds_a_valid_deterministic_schedule_within_bounds() -> No
 
     assert validated.plan_days
     assert all(day.total_minutes <= 90 for day in validated.plan_days)
-    assert all(
-        "2026-09-20" <= str(day.date) <= "2026-09-22" for day in validated.plan_days
-    )
+    assert all("2026-09-20" <= str(day.date) <= "2026-09-22" for day in validated.plan_days)
     assert ingestion.calls == []
     # Tasks carry the subject's name, not its id.
-    assert {task.subject_name for day in validated.plan_days for task in day.tasks} == {
-        "الفيزياء"
-    }
+    assert {task.subject_name for day in validated.plan_days for task in day.tasks} == {"الفيزياء"}
 
 
 @pytest.mark.asyncio
@@ -292,14 +290,16 @@ async def test_rasheed_recommendations_reference_authoritative_topics_only() -> 
         "performance_summary": "الأداء قوي في الحركة ويحتاج إلى تحسين منظم في موضوع القوة.",
         "strengths": ["الحركة"],
         "weaknesses": ["القوة"],
-        "recommendations": [{
-            "title": "تدريب القوة",
-            "action": "حل مسائل إضافية عن القوة ومراجعة الأخطاء بعد كل محاولة.",
-            "reason": "درجة القوة أقل بوضوح من درجة الحركة في السجل الفعلي.",
-            "priority": "now",
-            "success_measure": "الوصول إلى 75 بالمئة في الاختبار التالي.",
-            "related_topics": ["القوة"],
-        }],
+        "recommendations": [
+            {
+                "title": "تدريب القوة",
+                "action": "حل مسائل إضافية عن القوة ومراجعة الأخطاء بعد كل محاولة.",
+                "reason": "درجة القوة أقل بوضوح من درجة الحركة في السجل الفعلي.",
+                "priority": "now",
+                "success_measure": "الوصول إلى 75 بالمئة في الاختبار التالي.",
+                "related_topics": ["القوة"],
+            }
+        ],
         "next_best_action": "ابدأ الآن بمجموعة مسائل القوة.",
         "confidence_note": "التحليل مبني على عشرين إجابة موثقة.",
     }
@@ -309,13 +309,15 @@ async def test_rasheed_recommendations_reference_authoritative_topics_only() -> 
         TaskType.RASHEED_RECOMMENDATIONS,
         Character.RASHEED,
         {
-            "metrics": [{
-                "name": "average_quiz_percentage",
-                "value": 70,
-                "unit": "percent",
-                "period": "all_time",
-                "authoritative": True,
-            }],
+            "metrics": [
+                {
+                    "name": "average_quiz_percentage",
+                    "value": 70,
+                    "unit": "percent",
+                    "period": "all_time",
+                    "authoritative": True,
+                }
+            ],
             "topic_performance": [
                 {"topic": "الحركة", "score": 90, "answered_questions": 10},
                 {"topic": "القوة", "score": 50, "answered_questions": 10},
@@ -489,14 +491,16 @@ async def test_rasheed_without_topic_data_reports_no_topic_weaknesses() -> None:
         "performance_summary": "لا توجد بيانات كافية بعد لتحليل الأداء حسب الموضوع.",
         "strengths": [],
         "weaknesses": ["لم تُسجّل أي محاولات في الاختبارات القصيرة (quiz_attempts = 0)."],
-        "recommendations": [{
-            "title": "ابدأ بأول اختبار",
-            "action": "أنشئ اختبارًا قصيرًا من فاحص على أحد مصادرك ثم راجع أخطاءك.",
-            "reason": "لا توجد بعد محاولات اختبار يمكن تحليل الأداء على أساسها.",
-            "priority": "now",
-            "success_measure": "إكمال أول اختبار قصير هذا الأسبوع.",
-            "related_topics": [],
-        }],
+        "recommendations": [
+            {
+                "title": "ابدأ بأول اختبار",
+                "action": "أنشئ اختبارًا قصيرًا من فاحص على أحد مصادرك ثم راجع أخطاءك.",
+                "reason": "لا توجد بعد محاولات اختبار يمكن تحليل الأداء على أساسها.",
+                "priority": "now",
+                "success_measure": "إكمال أول اختبار قصير هذا الأسبوع.",
+                "related_topics": [],
+            }
+        ],
         "next_best_action": "ابدأ باختبار قصير من فاحص على أحد مصادرك.",
         "confidence_note": "التحليل مبني على بيانات محدودة جدًا.",
     }
@@ -504,13 +508,15 @@ async def test_rasheed_without_topic_data_reports_no_topic_weaknesses() -> None:
         TaskType.RASHEED_RECOMMENDATIONS,
         Character.RASHEED,
         {
-            "metrics": [{
-                "name": "quiz_attempts",
-                "value": 0,
-                "unit": "count",
-                "period": "all_time",
-                "authoritative": True,
-            }],
+            "metrics": [
+                {
+                    "name": "quiz_attempts",
+                    "value": 0,
+                    "unit": "count",
+                    "period": "all_time",
+                    "authoritative": True,
+                }
+            ],
             "topic_performance": [],
             "recent_actions": [],
             "language": "ar",
@@ -522,3 +528,102 @@ async def test_rasheed_without_topic_data_reports_no_topic_weaknesses() -> None:
     )
 
     assert RasheedResult.model_validate(result.result_json).weaknesses == []
+
+
+@pytest.mark.asyncio
+async def test_kholasa_reports_how_many_flashcards_the_grounding_check_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A card the evidence does not support is removed, and "جيب الإنقاذ" is
+    built from nothing else. Removing it silently leaves a learner with a
+    short deck and nobody able to say whether the source was thin or the
+    check ate the output."""
+    _Retriever.calls.clear()
+    monkeypatch.setattr(kholasa_module, "RAGRetriever", _Retriever)
+    output = {
+        "title": "خلاصة آلية التحقق",
+        "executive_summary": ARABIC_FACT + " ويعرض المصدر وظيفة كل مرحلة بوضوح.",
+        "detailed_summary": ARABIC_FACT + " وتعمل هذه المراحل بصورة متتابعة.",
+        "key_points": [ARABIC_FACT],
+        "important_terms": ["آلية التحقق"],
+        "covered_topics": ["آلية التحقق"],
+        "review_questions": [],
+        "flashcards": [
+            {
+                "front": "كم عدد مراحل آلية التحقق في برّاق؟",
+                "back": "سبع مراحل مستقلة ومتتابعة.",
+                "source_references": [1],
+            },
+            {
+                "front": "ما عاصمة أستراليا؟",
+                "back": "كانبيرا، وليست سيدني كما يشيع.",
+                "source_references": [1],
+            },
+        ],
+        "limitations": [],
+        "citations": [],
+    }
+    job = _job(
+        TaskType.KHOLASA_GENERATE_SUMMARY,
+        Character.KHOLASA,
+        {
+            "source_ids": [SOURCE_ID],
+            "summary_length": "medium",
+            "focus_topics": ["آلية التحقق"],
+            "include_review_questions": False,
+            "include_flashcards": True,
+            "language": "ar",
+        },
+    )
+
+    result = await KholasaPipeline().execute(
+        _context(job, _Generation({KholasaResult: output}), _Ingestion())
+    )
+
+    validated = KholasaResult.model_validate(result.result_json)
+    assert len(validated.flashcards) == 1
+    assert "flashcards_dropped: 1" in result.warnings
+
+
+@pytest.mark.asyncio
+async def test_kholasa_warns_about_nothing_when_every_card_is_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _Retriever.calls.clear()
+    monkeypatch.setattr(kholasa_module, "RAGRetriever", _Retriever)
+    output = {
+        "title": "خلاصة آلية التحقق",
+        "executive_summary": ARABIC_FACT + " ويعرض المصدر وظيفة كل مرحلة بوضوح.",
+        "detailed_summary": ARABIC_FACT + " وتعمل هذه المراحل بصورة متتابعة.",
+        "key_points": [ARABIC_FACT],
+        "important_terms": ["آلية التحقق"],
+        "covered_topics": ["آلية التحقق"],
+        "review_questions": [],
+        "flashcards": [
+            {
+                "front": "كم عدد مراحل آلية التحقق في برّاق؟",
+                "back": "سبع مراحل مستقلة ومتتابعة.",
+                "source_references": [1],
+            }
+        ],
+        "limitations": [],
+        "citations": [],
+    }
+    job = _job(
+        TaskType.KHOLASA_GENERATE_SUMMARY,
+        Character.KHOLASA,
+        {
+            "source_ids": [SOURCE_ID],
+            "summary_length": "medium",
+            "focus_topics": ["آلية التحقق"],
+            "include_review_questions": False,
+            "include_flashcards": True,
+            "language": "ar",
+        },
+    )
+
+    result = await KholasaPipeline().execute(
+        _context(job, _Generation({KholasaResult: output}), _Ingestion())
+    )
+
+    assert not any(warning.startswith("flashcards_dropped") for warning in result.warnings)

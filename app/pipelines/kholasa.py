@@ -106,7 +106,12 @@ class KholasaPipeline(AIPipeline):
                 continue
             grounding_scores.append(score)
             supported_cards.append(card)
-        if len(supported_cards) != len(result.flashcards):
+        # A dropped card is a silent hole in "جيب الإنقاذ", which is built
+        # entirely from these cards: without a warning, a learner sees a
+        # short deck and nobody can tell whether the source was thin or the
+        # grounding check ate half the output.
+        flashcards_dropped = len(result.flashcards) - len(supported_cards)
+        if flashcards_dropped:
             result = result.model_copy(update={"flashcards": supported_cards})
         summary_score = ClaimEvidenceValidator.validate(
             claim=" ".join([result.executive_summary, *result.key_points]),
@@ -123,7 +128,8 @@ class KholasaPipeline(AIPipeline):
             groundedness_score=groundedness,
             warnings=scope_warnings
             + (["suspicious_source_content"] if rag.suspicious_source_detected else [])
-            + (["profanity_redacted"] if profanity_redacted else []),
+            + (["profanity_redacted"] if profanity_redacted else [])
+            + ([f"flashcards_dropped: {flashcards_dropped}"] if flashcards_dropped else []),
             security_flags=suspicious_source_flags(request.source_ids)
             if rag.suspicious_source_detected
             else [],

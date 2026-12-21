@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+import app.services.cost as cost
 from app.core.config import get_settings
 from app.services.cost import CostCalculator
 
@@ -106,3 +107,50 @@ def test_max_transcription_cost_is_the_published_per_minute_estimate() -> None:
     cost = calculator.max_transcription_cost("gpt-4o-mini-transcribe", max_seconds=120.0)
     assert cost == calculator.audio_cost("gpt-4o-mini-transcribe", seconds=120.0)
     assert cost == 0.006
+
+
+# --- Arabic token density -------------------------------------------------
+#
+# estimate_tokens() is what max_generation_cost() reserves against before a
+# paid call. Measured on 2026-12-21 with o200k_base (the gpt-5 family's
+# encoder) on 14,207 characters of real retrieved Arabic: 2.92 characters per
+# token, where the old flat chars // 4 reserved 26.9% less than the call
+# consumed. Too small a hold is a safety hole, not a saving.
+
+_ARABIC = (
+    "يتكوّن الجهاز العصبي المركزي من الدماغ والنخاع الشوكي، ويحيط بهما ثلاث "
+    "أغشية تُسمّى السحايا، ويملأ الفراغ بينها السائل الدماغي الشوكي الذي يحمي "
+    "الأنسجة من الصدمات وينقل الغذاء ويزيل الفضلات عن الخلايا العصبية."
+)
+_ENGLISH = (
+    "The central nervous system consists of the brain and the spinal cord, "
+    "wrapped in three membranes called the meninges."
+)
+
+
+def test_arabic_text_is_measured_as_arabic() -> None:
+    assert cost.arabic_share(_ARABIC) > 0.8
+    assert cost.arabic_share(_ENGLISH) == 0.0
+
+
+def test_an_arabic_estimate_is_larger_than_the_old_flat_quarter() -> None:
+    assert cost.estimate_tokens(_ARABIC) > len(_ARABIC) // 4
+
+
+def test_arabic_is_estimated_within_ten_percent_of_the_measured_density() -> None:
+    measured = len(_ARABIC) / 2.92
+    assert abs(cost.estimate_tokens(_ARABIC) - measured) / measured < 0.10
+
+
+def test_english_keeps_the_four_character_estimate() -> None:
+    assert cost.estimate_tokens(_ENGLISH) == len(_ENGLISH) // 4
+
+
+def test_arabic_carrying_latin_terms_and_numbers_is_still_arabic() -> None:
+    mixed = "التوافر الحيوي (Bioavailability) يبلغ 60% بعد 4 ساعات من تناول الدواء."
+    assert cost.estimate_tokens(mixed) > len(mixed) // 4
+
+
+def test_empty_text_costs_nothing_to_reserve() -> None:
+    assert cost.estimate_tokens("") == 0
+    assert cost.arabic_share("") == 0.0
