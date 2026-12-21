@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi import APIRouter
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 
@@ -84,7 +84,7 @@ async def live() -> APIEnvelope[HealthStatus]:
 @router.get("/ready", response_model=APIEnvelope[HealthStatus])
 async def ready(
     session: DbSession, redis: RedisClient
-) -> APIEnvelope[HealthStatus] | ORJSONResponse:
+) -> APIEnvelope[HealthStatus] | JSONResponse:
     settings = get_settings()
     database_status = "ok"
     redis_status = "ok"
@@ -120,7 +120,7 @@ async def ready(
             timestamp=datetime.now(UTC),
         )
     )
-    return ORJSONResponse(
+    return JSONResponse(
         status_code=200 if status == "ok" else 503,
         content=payload.model_dump(mode="json"),
     )

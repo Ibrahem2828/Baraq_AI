@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from starlette.middleware.base import RequestResponseEndpoint
@@ -91,7 +91,7 @@ app = FastAPI(
     openapi_url=(
         f"{settings.public_api_prefix}/openapi.json" if settings.app_env != "production" else None
     ),
-    default_response_class=ORJSONResponse,
+    default_response_class=JSONResponse,
     lifespan=lifespan,
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
@@ -139,9 +139,9 @@ async def request_context(request: Request, call_next: RequestResponseEndpoint) 
 
 
 @app.exception_handler(AppError)
-async def app_error_handler(request: Request, exc: AppError) -> ORJSONResponse:
+async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
     request_id = _request_id_of(request)
-    return ORJSONResponse(
+    return JSONResponse(
         status_code=exc.status_code,
         content=APIEnvelope(
             success=False,
@@ -158,7 +158,7 @@ async def app_error_handler(request: Request, exc: AppError) -> ORJSONResponse:
 @app.exception_handler(RequestValidationError)
 async def request_validation_error_handler(
     request: Request, exc: RequestValidationError
-) -> ORJSONResponse:
+) -> JSONResponse:
     request_id = _request_id_of(request)
     errors = [{"loc": list(error["loc"]), "type": error["type"]} for error in exc.errors()]
     code = (
@@ -166,7 +166,7 @@ async def request_validation_error_handler(
         if any("input" in error["loc"] for error in errors)
         else "invalid_contract"
     )
-    return ORJSONResponse(
+    return JSONResponse(
         status_code=422,
         content=APIEnvelope(
             success=False,
@@ -181,10 +181,10 @@ async def request_validation_error_handler(
 
 
 @app.exception_handler(Exception)
-async def unhandled_error_handler(request: Request, exc: Exception) -> ORJSONResponse:
+async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
     request_id = _request_id_of(request)
     logger.exception("unhandled_error", request_id=request_id, error=sanitize_exception(exc))
-    return ORJSONResponse(
+    return JSONResponse(
         status_code=500,
         content=APIEnvelope(
             success=False,
