@@ -104,3 +104,9 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["pydub", "pydub.*"]
 ignore_missing_imports = true
+
+# tiktoken is a measurement-only dependency (scripts/measure_prompt_tokens.py);
+# it is deliberately not a runtime or dev dependency of the service.
+[[tool.mypy.overrides]]
+module = ["tiktoken", "tiktoken.*"]
+ignore_missing_imports = true
