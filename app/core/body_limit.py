@@ -1,8 +1,25 @@
 from __future__ import annotations
 
-import orjson
+import json
+
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+#: The 413 body never varies, so it is serialized once at import. Compact
+#: separators keep the bytes identical to what a JSON serializer emits by
+#: default, so nothing downstream sees a formatting change.
+_REJECTION_BODY = json.dumps(
+    {
+        "success": False,
+        "error": {
+            "code": "payload_too_large",
+            "message": "Request body exceeds the configured size limit",
+            "details": None,
+            "request_id": None,
+        },
+    },
+    separators=(",", ":"),
+).encode()
 
 
 class MaxRequestBodyMiddleware:
@@ -60,17 +77,6 @@ class MaxRequestBodyMiddleware:
 
     @staticmethod
     async def _reject(send: Send) -> None:
-        body = orjson.dumps(
-            {
-                "success": False,
-                "error": {
-                    "code": "payload_too_large",
-                    "message": "Request body exceeds the configured size limit",
-                    "details": None,
-                    "request_id": None,
-                },
-            }
-        )
         await send(
             {
                 "type": "http.response.start",
@@ -78,4 +84,4 @@ class MaxRequestBodyMiddleware:
                 "headers": [(b"content-type", b"application/json")],
             }
         )
-        await send({"type": "http.response.body", "body": body})
+        await send({"type": "http.response.body", "body": _REJECTION_BODY})

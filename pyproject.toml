@@ -35,7 +35,6 @@ dependencies = [
   # advisories still affecting the 48/49 line, so a lower bound below 50
   # would allow a production image with a known vulnerable wheel.
   "cryptography>=50.0.0,<51",
-  "orjson>=3.10,<4.0",
   "PyYAML>=6.0,<7.0",
   "tenacity>=9.0,<10.0",
   "pypdf>=6.21.4,<7.0",
