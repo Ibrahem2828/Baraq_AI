@@ -133,8 +133,10 @@ class Settings(BaseSettings):
     openai_secondary_monthly_budget_usd: float = 50.0
 
     openai_model_high_quality: str = "gpt-5.1"
-    openai_model_balanced: str = "gpt-5-mini"
-    openai_model_fast: str = "gpt-5-nano"
+    # OpenAI withdrew gpt-5-mini and gpt-5-nano; on 2026-12-23 every task
+    # routed to the balanced tier failed with a 404 deprecation error.
+    openai_model_balanced: str = "gpt-5.4-mini"
+    openai_model_fast: str = "gpt-5.4-nano"
     openai_embedding_model: str = "text-embedding-3-small"
     # gpt-4o-mini-transcribe is half the cost of gpt-4o-transcribe ($0.003 vs
     # $0.006/minute) with comparable quality for clear classroom audio; Sada
