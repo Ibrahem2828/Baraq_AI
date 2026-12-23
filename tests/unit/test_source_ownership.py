@@ -82,3 +82,26 @@ async def test_backend_client_skips_project_check_when_caller_passes_none(
     manifest = await client.get_source_manifest(source_id="source-a", user_id="user-a")
     assert manifest.project_id == "project-a"
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_learner_context_is_requested_for_the_job_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit BE-4 (2026-12-14): the learner context's metrics must describe
+    the job's project, so the project is part of the signed request target."""
+    client = BackendClient()
+    targets: list[str] = []
+
+    async def record(method: str, path: str, **kwargs: object) -> object:
+        targets.append(path)
+        return object()
+
+    monkeypatch.setattr(client, "_request", record)
+    await client.get_learner_context(user_id="7", project_id="42")
+    await client.get_learner_context(user_id="7")
+    assert targets == [
+        "/api/internal/v1/ai/users/7/context/?project_id=42",
+        "/api/internal/v1/ai/users/7/context/",
+    ]
+    await client.aclose()

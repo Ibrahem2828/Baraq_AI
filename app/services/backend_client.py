@@ -147,12 +147,19 @@ class BackendClient:
             ),
         )
 
-    async def get_learner_context(self, *, user_id: str) -> LearnerContext:
+    async def get_learner_context(
+        self, *, user_id: str, project_id: str | None = None
+    ) -> LearnerContext:
+        """The learner's profile and metrics; with ``project_id`` the metrics
+        cover that project only (Django checks it belongs to the user)."""
+        path = BACKEND_ENDPOINTS.learner_context(user_id)
+        if project_id is not None:
+            path = f"{path}?{urlencode({'project_id': project_id})}"
         return cast(
             LearnerContext,
             await self._request(
                 "GET",
-                BACKEND_ENDPOINTS.learner_context(user_id),
+                path,
                 response_model=LearnerContext,
             ),
         )

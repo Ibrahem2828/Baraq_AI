@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -9,16 +10,49 @@ import yaml
 from app.core.config import get_settings
 from app.core.errors import AppError
 
-# Rough, standard English/Arabic-mixed-text heuristic (~4 characters per
-# token) used only where a provider genuinely never reports exact usage
-# (Gemini's embedContent response, see gemini_provider.embed) or ahead of a
-# call, for a pre-flight budget reservation estimate -- never as a
+# Characters per token, used only where a provider genuinely never reports
+# exact usage (Gemini's embedContent response, see gemini_provider.embed) or
+# ahead of a call, for a pre-flight budget reservation estimate -- never as a
 # substitute for real usage when the provider does report it.
+#
+# The single value of 4 was an English heuristic applied to an Arabic-first
+# platform. Measured on 2026-12-21 against the o200k_base encoder (the gpt-5
+# family this service routes to), on 14,207 characters of real retrieved
+# Arabic source text: 2.92 characters per token, so chars // 4 reserved
+# 26.9% LESS than the call actually consumed. A budget hold that is too
+# small is a safety hole, not a saving: it lets spend past the ceiling the
+# hold exists to enforce.
+#
+# Reproduce with scripts/measure_prompt_tokens.py.
 CHARS_PER_TOKEN_ESTIMATE = 4
+#: Measured 2.92; rounded down to reserve a little more rather than less.
+ARABIC_CHARS_PER_TOKEN_ESTIMATE = 2.9
+#: Above this share of Arabic letters, a text is priced as Arabic. Mixed
+#: technical Arabic (terms and numbers in Latin script) sits well above it.
+ARABIC_SHARE_THRESHOLD = 0.3
+
+_ARABIC_LETTERS = re.compile(r"[\u0621-\u064a]")
+_NON_SPACE = re.compile(r"\S")
+
+
+def arabic_share(text: str) -> float:
+    """Share of a text's non-space characters that are Arabic letters."""
+    total = len(_NON_SPACE.findall(text))
+    if not total:
+        return 0.0
+    return len(_ARABIC_LETTERS.findall(text)) / total
 
 
 def estimate_tokens(text: str) -> int:
-    return max(1, len(text) // CHARS_PER_TOKEN_ESTIMATE) if text else 0
+    """A pre-flight token estimate that does not under-reserve on Arabic."""
+    if not text:
+        return 0
+    per_token = (
+        ARABIC_CHARS_PER_TOKEN_ESTIMATE
+        if arabic_share(text) >= ARABIC_SHARE_THRESHOLD
+        else CHARS_PER_TOKEN_ESTIMATE
+    )
+    return max(1, int(len(text) / per_token))
 
 
 class UnpricedModelError(AppError):

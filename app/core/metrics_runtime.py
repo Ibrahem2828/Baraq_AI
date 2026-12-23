@@ -117,8 +117,8 @@ async def _gather(session: AsyncSession) -> DbSnapshot:
         .where(JobDispatchOutboxEvent.status.in_(_OUTBOX_STATUSES))
         .group_by(JobDispatchOutboxEvent.status)
     )
-    for status, count in outbox_rows.all():
-        snapshot.outbox_counts[status.value] = int(count)
+    for outbox_status, count in outbox_rows.all():
+        snapshot.outbox_counts[outbox_status.value] = int(count)
     # Age is measured from available_at (when the event became due), not
     # created_at: an event deliberately parked in retry backoff is not stuck.
     oldest_pending = await session.scalar(
@@ -128,8 +128,8 @@ async def _gather(session: AsyncSession) -> DbSnapshot:
     )
     snapshot.outbox_oldest_pending_age_seconds = max(0.0, float(oldest_pending or 0.0))
     job_rows = await session.execute(select(AIJob.status, func.count()).group_by(AIJob.status))
-    for status, count in job_rows.all():
-        snapshot.jobs_by_status[status.value] = int(count)
+    for job_status, count in job_rows.all():
+        snapshot.jobs_by_status[job_status.value] = int(count)
     oldest_job = await session.scalar(
         select(func.extract("epoch", now - func.min(AIJob.created_at))).where(
             AIJob.status.not_in(_TERMINAL)

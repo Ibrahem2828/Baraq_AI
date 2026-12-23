@@ -135,3 +135,50 @@ def transcript_preservation_score(*, raw_transcript: str, cleaned_transcript: st
             code="transcript_preservation_failed",
         )
     return round(score, 6)
+
+
+#: Arabic-Indic digits mapped onto ASCII so "٦٠" and "60" are the same number.
+_ARABIC_INDIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+#: A number as a learner would read it: 60, 1.8, 3/4, 1,500.
+_NUMBER = re.compile(r"\d+(?:[.,/]\d+)*")
+
+
+def numbers_in(text: str) -> set[str]:
+    """Every number in a text, normalised so script and separators do not
+    make the same quantity look like two.
+
+    Trailing zeros after a decimal point are dropped ("1.50" == "1.5") and
+    thousands commas are removed ("1,500" == "1500"); a fraction keeps its
+    slash, because 3/4 is not 34.
+    """
+    found: set[str] = set()
+    for raw in _NUMBER.findall(text.translate(_ARABIC_INDIC_DIGITS)):
+        if "/" in raw:
+            found.add(raw)
+            continue
+        value = raw.replace(",", "")
+        if "." in value:
+            value = value.rstrip("0").rstrip(".")
+        found.add(value or "0")
+    return found
+
+
+def unsupported_numbers(*, claim: str, evidence_texts: list[str]) -> set[str]:
+    """Numbers the claim states that no cited evidence contains.
+
+    The lexical check above is a floor, not a fact check: it passes a claim
+    that shares 8% of its words with the source, whatever numbers it invents.
+    For study material a wrong number is the most damaging error there is --
+    a learner memorises it -- and it is also the cheapest one to catch,
+    because a number either appears in the source or it does not.
+
+    Returns the offending numbers rather than raising, so a caller can
+    choose: drop the one flashcard that carries an invented figure, or warn
+    on a whole summary. Nothing here understands arithmetic: a figure the
+    source states only as a sum of two others is reported as unsupported,
+    which is why this is a warning signal and not a hard gate.
+    """
+    supported: set[str] = set()
+    for evidence in evidence_texts:
+        supported |= numbers_in(evidence)
+    return numbers_in(claim) - supported

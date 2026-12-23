@@ -35,10 +35,13 @@ dependencies = [
   # advisories still affecting the 48/49 line, so a lower bound below 50
   # would allow a production image with a known vulnerable wheel.
   "cryptography>=50.0.0,<51",
-  "orjson>=3.10,<4.0",
   "PyYAML>=6.0,<7.0",
   "tenacity>=9.0,<10.0",
-  "pypdf>=6.21.4,<7.0",
+  # 6.x is affected by CVE-2026-150312, fixed in 7.2.0. pypdf 7 lists no
+  # breaking change for the API used in app/rag/extractors.py -- PdfReader
+  # over a BytesIO, len(reader.pages), page.extract_text(); 7.0.0 dropped
+  # Python 3.9 and cryptography<43, neither of which applies here.
+  "pypdf>=7.2.0,<8.0",
   "python-docx>=1.1,<2.0",
   "python-pptx>=1.0,<2.0",
   # python-pptx imports Pillow at runtime. Pin its security-fixed line here
@@ -103,4 +106,10 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["pydub", "pydub.*"]
+ignore_missing_imports = true
+
+# tiktoken is a measurement-only dependency (scripts/measure_prompt_tokens.py);
+# it is deliberately not a runtime or dev dependency of the service.
+[[tool.mypy.overrides]]
+module = ["tiktoken", "tiktoken.*"]
 ignore_missing_imports = true

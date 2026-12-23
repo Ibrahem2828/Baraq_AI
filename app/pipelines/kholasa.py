@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import json
-
 from app.core.errors import ValidationFailure
 from app.core.profanity import redact_model_list, redact_model_text
 from app.core.security_flags import suspicious_source_flags
 from app.pipelines.base import AIPipeline, PipelineContext, PipelineResult, require_project_id
-from app.pipelines.learner_request import learner_instructions
+from app.pipelines.learner_request import learner_instructions, task_parameters
 from app.pipelines.student_text import clean_student_text
 from app.prompts.registry import get_prompt_registry
 from app.rag.grounding import ClaimEvidenceValidator
@@ -66,7 +64,7 @@ class KholasaPipeline(AIPipeline):
         context.job.prompt_version = prompt.version
         context.job.prompt_checksum = prompt.checksum
         user_input = prompt.render_user(
-            task_parameters=json.dumps(request.model_dump(mode="json"), ensure_ascii=False),
+            task_parameters=task_parameters(request),
             source_context=rag.text,
             learner_instructions=instructions_block,
         )
@@ -108,7 +106,12 @@ class KholasaPipeline(AIPipeline):
                 continue
             grounding_scores.append(score)
             supported_cards.append(card)
-        if len(supported_cards) != len(result.flashcards):
+        # A dropped card is a silent hole in "جيب الإنقاذ", which is built
+        # entirely from these cards: without a warning, a learner sees a
+        # short deck and nobody can tell whether the source was thin or the
+        # grounding check ate half the output.
+        flashcards_dropped = len(result.flashcards) - len(supported_cards)
+        if flashcards_dropped:
             result = result.model_copy(update={"flashcards": supported_cards})
         summary_score = ClaimEvidenceValidator.validate(
             claim=" ".join([result.executive_summary, *result.key_points]),
@@ -125,7 +128,8 @@ class KholasaPipeline(AIPipeline):
             groundedness_score=groundedness,
             warnings=scope_warnings
             + (["suspicious_source_content"] if rag.suspicious_source_detected else [])
-            + (["profanity_redacted"] if profanity_redacted else []),
+            + (["profanity_redacted"] if profanity_redacted else [])
+            + ([f"flashcards_dropped: {flashcards_dropped}"] if flashcards_dropped else []),
             security_flags=suspicious_source_flags(request.source_ids)
             if rag.suspicious_source_detected
             else [],
