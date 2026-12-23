@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from app.core.endpoints import BACKEND_ENDPOINTS
 
@@ -67,7 +68,7 @@ def test_django_internal_endpoint_contract_has_no_credit_or_materialize_calls() 
     assert not hasattr(BACKEND_ENDPOINTS, "materialize")
 
 
-def test_learner_context_carries_the_project_id_django_reports():
+def test_learner_context_carries_the_project_id_django_reports() -> None:
     """Khota asks for one project's metrics, so Django echoes `project_id`.
 
     The field was undeclared here while the model forbade extras, so the whole
@@ -79,7 +80,7 @@ def test_learner_context_carries_the_project_id_django_reports():
 
     from app.schemas.backend import LearnerContext
 
-    payload = {
+    payload: dict[str, Any] = {
         "user_id": "42",
         "project_id": None,
         "education_stage": "secondary",
@@ -95,7 +96,7 @@ def test_learner_context_carries_the_project_id_django_reports():
     assert LearnerContext.model_validate({**payload, "project_id": "10"}).project_id == "10"
 
 
-def test_a_field_django_adds_later_cannot_break_a_pipeline():
+def test_a_field_django_adds_later_cannot_break_a_pipeline() -> None:
     """The reason the bug above lasted three months: an additive change on
     Django's side was a hard failure here. Unknown fields are now ignored on
     what Django answers, while what we accept from callers stays strict."""
