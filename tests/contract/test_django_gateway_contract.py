@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from app.core.endpoints import BACKEND_ENDPOINTS
 
@@ -65,3 +66,47 @@ def test_django_internal_endpoint_contract_has_no_credit_or_materialize_calls() 
     assert BACKEND_ENDPOINTS.job_webhook == "/api/internal/v1/ai/webhooks/jobs/"
     assert not hasattr(BACKEND_ENDPOINTS, "credits_reserve")
     assert not hasattr(BACKEND_ENDPOINTS, "materialize")
+
+
+def test_learner_context_carries_the_project_id_django_reports() -> None:
+    """Khota asks for one project's metrics, so Django echoes `project_id`.
+
+    The field was undeclared here while the model forbade extras, so the whole
+    response was refused: every study-plan job failed with
+    `provider_unavailable` from 2026-09-26 to 2026-12-23. Production payload,
+    `project_id` included and null, exactly as Django sends it when the
+    learner has no project.
+    """
+
+    from app.schemas.backend import LearnerContext
+
+    payload: dict[str, Any] = {
+        "user_id": "42",
+        "project_id": None,
+        "education_stage": "secondary",
+        "grade_level": "12",
+        "specialization": "scientific",
+        "daily_study_minutes": 90,
+        "selected_subjects": [],
+        "exam_dates": {},
+        "authoritative_metrics": {},
+    }
+    context = LearnerContext.model_validate(payload)
+    assert context.project_id is None
+    assert LearnerContext.model_validate({**payload, "project_id": "10"}).project_id == "10"
+
+
+def test_a_field_django_adds_later_cannot_break_a_pipeline() -> None:
+    """The reason the bug above lasted three months: an additive change on
+    Django's side was a hard failure here. Unknown fields are now ignored on
+    what Django answers, while what we accept from callers stays strict."""
+
+    from app.schemas.backend import CollectionManifest, LearnerContext, SourceManifest
+    from app.schemas.common import StrictModel
+
+    assert LearnerContext.model_validate(
+        {"user_id": "42", "a_field_django_adds_next_quarter": 1}
+    ).user_id == "42"
+    for model in (SourceManifest, CollectionManifest, LearnerContext):
+        assert model.model_config["extra"] == "ignore"
+        assert not issubclass(model, StrictModel)
