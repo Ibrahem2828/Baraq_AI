@@ -111,7 +111,7 @@ def test_shipped_defaults_are_fully_priced_for_live_staging_and_production() -> 
 def test_required_models_cover_every_routed_tier_and_the_capability_models() -> None:
     required = required_priced_models(_settings(provider_mode="live"))
 
-    assert {"gpt-5.1", "gpt-5-mini", "gpt-5-nano"} <= set(required)
+    assert {"gpt-5.1", "gpt-5.4-mini", "gpt-5.4-nano"} <= set(required)
     assert "gpt-4o-mini-transcribe" in required
     assert "omni-moderation-latest" in required
     assert "text-embedding-3-small" in required
@@ -150,13 +150,13 @@ def test_startup_fails_for_a_price_still_pending_verification(tmp_path: Path) ->
     text = PRICING.read_text(encoding="utf-8")
     pricing.write_text(
         text.replace(
-            "  gpt-5-nano:\n    status: verified_live",
-            "  gpt-5-nano:\n    status: pending_verification",
+            "  gpt-5.4-nano:\n    status: verified_live",
+            "  gpt-5.4-nano:\n    status: pending_verification",
         ),
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="gpt-5-nano"):
+    with pytest.raises(ValueError, match="gpt-5.4-nano"):
         validate_pricing_coverage(
             _settings(app_env="staging", provider_mode="live", pricing_config_path=pricing)
         )
