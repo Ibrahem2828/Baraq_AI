@@ -48,6 +48,25 @@ models:
     cached_input_per_million: 0.125
     output_per_million: 10.00
     currency: USD
+  # Verified against developers.openai.com/api/docs/pricing on 2026-12-23,
+  # Standard tier. gpt-5-mini and gpt-5-nano were withdrawn by OpenAI on or
+  # before this date -- they answer 404 -- and gpt-5.4-mini/nano succeed them.
+  # Their entries are kept below so historical usage can still be costed.
+  gpt-5.4-mini:
+    status: verified_live
+    effective_from: "2026-12-23"
+    input_per_million: 0.75
+    cached_input_per_million: 0.075
+    output_per_million: 4.50
+    currency: USD
+  gpt-5.4-nano:
+    status: verified_live
+    effective_from: "2026-12-23"
+    input_per_million: 0.20
+    cached_input_per_million: 0.02
+    output_per_million: 1.25
+    currency: USD
+  # withdrawn by OpenAI, kept for historical cost lookups only
   gpt-5-mini:
     status: verified_live
     effective_from: "2026-09-03"
