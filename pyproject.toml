@@ -37,7 +37,11 @@ dependencies = [
   "cryptography>=50.0.0,<51",
   "PyYAML>=6.0,<7.0",
   "tenacity>=9.0,<10.0",
-  "pypdf>=6.21.4,<7.0",
+  # 6.x is affected by CVE-2026-150312, fixed in 7.2.0. pypdf 7 lists no
+  # breaking change for the API used in app/rag/extractors.py -- PdfReader
+  # over a BytesIO, len(reader.pages), page.extract_text(); 7.0.0 dropped
+  # Python 3.9 and cryptography<43, neither of which applies here.
+  "pypdf>=7.2.0,<8.0",
   "python-docx>=1.1,<2.0",
   "python-pptx>=1.0,<2.0",
   # python-pptx imports Pillow at runtime. Pin its security-fixed line here
