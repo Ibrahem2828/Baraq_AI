@@ -5,10 +5,10 @@ from typing import Any
 
 from pydantic import Field
 
-from app.schemas.common import StrictModel
+from app.schemas.common import BackendResponseModel
 
 
-class SourceManifest(StrictModel):
+class SourceManifest(BackendResponseModel):
     source_id: str
     owner_user_id: str
     project_id: str | None = None
@@ -22,7 +22,7 @@ class SourceManifest(StrictModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class CollectionManifest(StrictModel):
+class CollectionManifest(BackendResponseModel):
     collection_id: str
     owner_user_id: str
     project_id: str | None = None
@@ -31,8 +31,12 @@ class CollectionManifest(StrictModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class LearnerContext(StrictModel):
+class LearnerContext(BackendResponseModel):
     user_id: str
+    # Echoed back by Django when we ask for one project's metrics. Declared
+    # here, like its two siblings above, because leaving it out is what broke
+    # Khota: this model refused the whole response over it.
+    project_id: str | None = None
     education_stage: str | None = None
     grade_level: str | None = None
     specialization: str | None = None
