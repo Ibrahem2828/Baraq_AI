@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+import re
 from pathlib import Path
 from typing import Any
 
@@ -156,7 +157,7 @@ def test_startup_fails_for_a_price_still_pending_verification(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="gpt-5.4-nano"):
+    with pytest.raises(ValueError, match=re.escape("gpt-5.4-nano")):
         validate_pricing_coverage(
             _settings(app_env="staging", provider_mode="live", pricing_config_path=pricing)
         )
