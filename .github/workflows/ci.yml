@@ -210,16 +210,29 @@ jobs:
       - name: Package and secret hygiene scan
         run: python scripts/validate_package.py
 
-      # See the matching step in the backend. The cryptography pin here was
-      # capped below every release that fixed the OpenSSL advisory its wheels
-      # bundle, which is the kind of drift only a scheduled check catches.
+      # The cryptography pin here was capped below every release that fixed
+      # the OpenSSL advisory its wheels bundle, which is the kind of drift
+      # only a scheduled check catches. This step also sees the backend's
+      # requirements, installed above for the interop check, and the backend
+      # has no audit of its own yet -- so a finding here may belong there.
       - name: Dependency vulnerability audit
         run: |
           python -m pip install --quiet pip-audit
           # Audit the installed environment, not only the editable runtime
           # requirement. CI installs `.[dev]`, so this also gates test/tooling
           # dependencies that can otherwise silently drift below a fix.
-          pip-audit --local --skip-editable --progress-spinner off
+          #
+          # CVE-2026-137940 (pillow) is ignored rather than fixed: 13.0.0 is
+          # the newest release there is, so no upgrade clears it. It is also
+          # unreachable here. The flaw is ImageMath's INT32_MIN / -1, and
+          # nothing in either repo imports ImageMath; the platform's only PIL
+          # caller, `receipt` in the backend's apps/subscriptions/wallet.py,
+          # opens with formats=("JPEG", "PNG"), while the advisory's mode-"I"
+          # image comes from a crafted TIFF. Upstream merged the fix in
+          # python-pillow/Pillow#10641 (f1d7ae1) and has not released it, so
+          # drop this flag at the next pillow release. Reviewed 2026-12-23.
+          pip-audit --local --skip-editable --progress-spinner off \
+            --ignore-vuln CVE-2026-137940
 
       - name: Django HMAC interop contract check
         run: |
