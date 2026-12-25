@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -41,6 +42,16 @@ def test_plan_compression_preserves_every_task_and_constraint(span: int, subject
     else:
         decoded = encoded
     assert decoded == [day.model_dump(mode="json") for day in days]
+
+
+def test_khota_prompt_forbids_internal_section_labels_in_student_copy() -> None:
+    from app.prompts.registry import PromptRegistry
+
+    prompt = PromptRegistry(
+        Path(__file__).resolve().parents[2] / "app" / "prompts" / "templates"
+    ).get("khota_generate_plan")
+    assert "4.4 لا تكتب أسماء الأقسام الداخلية" in prompt.system_prompt
+    assert "BACKEND_CONSTRAINTS" in prompt.system_prompt
 
 
 def test_task_parameters_omit_learner_free_text_and_internal_ids() -> None:
