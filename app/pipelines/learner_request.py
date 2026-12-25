@@ -8,10 +8,28 @@ source-only and safety rules apply (the prompts say so explicitly).
 
 from __future__ import annotations
 
+import json
+
+from pydantic import BaseModel
+
 from app.rag.guard import sanitize_untrusted_source
 from app.rag.outline import unit_label
 
 MAX_INSTRUCTIONS_CHARS = 1000
+
+#: Request fields that never go into TASK_PARAMETERS. ``instructions`` has its
+#: own guarded LEARNER_INSTRUCTIONS block; repeating it raw here duplicated it
+#: and bypassed that guard. Internal identifiers mean nothing to the model.
+_NOT_TASK_PARAMETERS = frozenset({"instructions", "source_ids", "subject_id"})
+
+
+def task_parameters(request: BaseModel) -> str:
+    """The request's settings as compact JSON, without learner free text or IDs."""
+    return json.dumps(
+        request.model_dump(mode="json", exclude=set(_NOT_TASK_PARAMETERS)),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def learner_instructions(

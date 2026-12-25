@@ -14,7 +14,7 @@ tasks:
   fahes_generate_quiz:
     prompt: fahes_generate_quiz
     max_output_tokens: 12000
-    reasoning_effort: medium
+    reasoning_effort: low
     timeout_seconds: 120
     candidates:
       - {provider: gemini, quality_tier: high_quality, priority: 10}
@@ -30,7 +30,7 @@ tasks:
   rasheed_recommendations:
     prompt: rasheed_recommend
     max_output_tokens: 6000
-    reasoning_effort: medium
+    reasoning_effort: low
     timeout_seconds: 75
     candidates:
       - {provider: gemini, quality_tier: balanced, priority: 10}

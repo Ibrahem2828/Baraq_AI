@@ -94,6 +94,22 @@ class OpenAIProvider(LLMProvider):
             request["reasoning"] = {"effort": reasoning_effort}
         try:
             response = await self.client.responses.create(**request)
+            if getattr(response, "status", None) == "incomplete":
+                raise ProviderError(
+                    "OpenAI response was incomplete; repeating the same budget is not useful",
+                    code="provider_output_incomplete",
+                    retryable=False,
+                )
+            if any(
+                getattr(part, "type", None) == "refusal"
+                for item in (getattr(response, "output", None) or [])
+                for part in (getattr(item, "content", None) or [])
+            ):
+                raise ProviderError(
+                    "OpenAI declined the request",
+                    code="provider_refusal",
+                    retryable=False,
+                )
             raw_text = response.output_text
             if not raw_text:
                 raise ProviderError(
@@ -110,7 +126,7 @@ class OpenAIProvider(LLMProvider):
             ) from exc
         except json.JSONDecodeError as exc:
             raise ValidationFailure("Provider output is not valid JSON") from exc
-        except ValidationFailure:
+        except (ValidationFailure, ProviderError):
             raise
         except Exception as exc:  # SDK exceptions are normalized here.
             status = getattr(exc, "status_code", None)

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from typing import Any
@@ -25,6 +24,7 @@ from app.db.session import AsyncSessionLocal
 from app.models.ai_job import ProviderAttempt
 from app.models.enums import ProviderAttemptStatus
 from app.pipelines.base import AIPipeline, PipelineContext, PipelineResult
+from app.pipelines.prompt_payload import compact_json
 from app.prompts.registry import get_prompt_registry
 from app.providers.base import ProviderResult, ProviderUsage, TranscriptionResult
 from app.providers.candidate import ProviderCandidate
@@ -339,9 +339,9 @@ class SadaPipeline(AIPipeline):
                 for seg in normalized_segments
             ]
             user_input = prompt_spec.render_user(
-                task_parameters=json.dumps(request.model_dump(mode="json"), ensure_ascii=False),
+                task_parameters=compact_json(request.model_dump(mode="json")),
                 raw_transcript=guarded_transcript.safe_text,
-                segment_timeline=json.dumps(segment_timeline, ensure_ascii=False),
+                segment_timeline=compact_json(segment_timeline),
             )
             cleanup = await context.generation.generate(
                 job=context.job,

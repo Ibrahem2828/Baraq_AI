@@ -9,6 +9,7 @@ summary request with ``pdf_ocr_required`` while each slide showed plain text.
 from __future__ import annotations
 
 import io
+import shutil
 import subprocess
 
 import pytest
@@ -52,9 +53,9 @@ def test_the_fixture_really_has_no_text_layer() -> None:
 
 
 def test_image_only_pdf_is_read_with_tesseract(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(extractors.shutil, "which", lambda name: "/usr/bin/tesseract")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/tesseract")
     monkeypatch.setattr(
-        extractors.subprocess,
+        subprocess,
         "run",
         lambda *args, **kwargs: _completed(0, b"Database Concepts\nReview"),
     )
@@ -72,7 +73,7 @@ def test_image_only_pdf_is_read_with_tesseract(monkeypatch: pytest.MonkeyPatch) 
 def test_without_tesseract_the_original_ocr_required_error_is_kept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(extractors.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
 
     with pytest.raises(ValidationFailure) as caught:
         DocumentExtractor().extract(
@@ -83,9 +84,9 @@ def test_without_tesseract_the_original_ocr_required_error_is_kept(
 
 
 def test_tesseract_failure_still_reports_ocr_required(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(extractors.shutil, "which", lambda name: "/usr/bin/tesseract")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/tesseract")
     monkeypatch.setattr(
-        extractors.subprocess,
+        subprocess,
         "run",
         lambda *args, **kwargs: _completed(1, b"", b"Error opening data file ara.traineddata"),
     )
@@ -108,8 +109,8 @@ def test_missing_arabic_pack_falls_back_to_english(monkeypatch: pytest.MonkeyPat
             return _completed(1, b"", b"Failed loading language 'ara'")
         return _completed(0, b"Recognised English text")
 
-    monkeypatch.setattr(extractors.shutil, "which", lambda name: "/usr/bin/tesseract")
-    monkeypatch.setattr(extractors.subprocess, "run", fake_run)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/tesseract")
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     document = DocumentExtractor().extract(
         filename="slides.pdf", mime_type="application/pdf", content=_image_only_pdf()
@@ -122,7 +123,7 @@ def test_missing_arabic_pack_falls_back_to_english(monkeypatch: pytest.MonkeyPat
 def test_an_oversized_scan_is_refused_instead_of_pinning_the_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(extractors.shutil, "which", lambda name: "/usr/bin/tesseract")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/tesseract")
     monkeypatch.setattr(extractors, "OCR_MAX_PAGES", 2)
 
     with pytest.raises(ValidationFailure) as caught:

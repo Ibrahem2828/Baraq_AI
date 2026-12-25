@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import json
-
 from app.core.errors import ValidationFailure
 from app.pipelines.base import AIPipeline, PipelineContext, PipelineResult
+from app.pipelines.prompt_payload import compact_json
 from app.prompts.registry import get_prompt_registry
 from app.rag.grounding import validate_topic_references
 from app.schemas.rasheed import RasheedRequest, RasheedResult
@@ -36,11 +35,10 @@ class RasheedPipeline(AIPipeline):
             "recent_actions": request.recent_actions,
         }
         user_input = prompt.render_user(
-            task_parameters=json.dumps(
-                {"learner_goal": request.learner_goal, "language": request.language},
-                ensure_ascii=False,
+            task_parameters=compact_json(
+                {"learner_goal": request.learner_goal, "language": request.language}
             ),
-            authority_data=json.dumps(authority_data, ensure_ascii=False),
+            authority_data=compact_json(authority_data),
         )
         provider_result = await context.generation.generate(
             job=context.job,

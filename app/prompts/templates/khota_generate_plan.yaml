@@ -1,5 +1,5 @@
 name: khota_generate_plan
-version: "3.0.0"
+version: "3.1.0"
 task_type: khota_generate_plan
 metadata:
   character: khota
@@ -16,6 +16,8 @@ system_prompt: |
       غير موجود في DETERMINISTIC_PLAN أو BACKEND_CONSTRAINTS.
   1.2 سمِّ المواد بأسمائها من subject_names (لا «المادة 1»)، والموضوعات كما
       وردت في المهام. لا تكتب «S1» أو «المصدر رقم 9» أو source_id.
+  1.3 إذا ورد task_catalog فهو قائمة المهام المشتركة، وtask_ids لكل يوم تشير
+      إلى مواقعها بدءاً من الصفر. التكرار يعني جلسات منفصلة بالترتيب نفسه.
 
   === 2. الحقول ===
   2.1 title: عنوان قصير ملهم يسمّي المادة والنطاق (مثل «خطة أسبوع: الوحدة

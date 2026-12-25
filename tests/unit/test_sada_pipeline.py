@@ -303,7 +303,7 @@ async def test_prompt_input_does_not_duplicate_segment_text(
     assert user_input.count(RAW_TEXT) == 1
     for segment in SEGMENTS:
         assert segment["text"] not in user_input.replace(RAW_TEXT, "", 1)
-    assert '"speaker": "S1"' in user_input or "'speaker': 'S1'" in user_input
+    assert '"speaker":"S1"' in user_input
 
 
 @pytest.mark.asyncio
