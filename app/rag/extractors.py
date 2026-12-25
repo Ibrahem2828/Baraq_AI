@@ -1,15 +1,32 @@
 from __future__ import annotations
 
 import io
+import logging
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
 from docx import Document
+from PIL import Image
 from pptx import Presentation
 from pypdf import PdfReader
 
 from app.core.errors import ValidationFailure
+
+logger = logging.getLogger(__name__)
+
+#: Screen-reading fallback for PDFs whose pages are pictures (PowerPoint
+#: exported as images, scanner output, print-to-PDF with pictures). Such a
+#: file has no text layer at all, so pypdf extracts nothing even though the
+#: slides are perfectly readable. Tesseract reads the largest raster images on
+#: each page. The limits below stop one oversized scan from pinning a worker.
+OCR_LANGUAGES = "ara+eng"
+OCR_MAX_PAGES = 40
+OCR_PAGE_TIMEOUT_SECONDS = 60
+OCR_MIN_IMAGE_EDGE = 64
+OCR_MAX_IMAGES_PER_PAGE = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,15 +101,98 @@ class DocumentExtractor:
             text = (page.extract_text() or "").replace("\x00", "").strip()
             if text:
                 pages.append(ExtractedPage(index, text))
-        if not pages:
-            raise ValidationFailure(
-                "PDF contains no extractable text; OCR is required",
-                code="pdf_ocr_required",
+        if pages:
+            return ExtractedDocument(
+                pages,
+                {"extractor": "pypdf", "page_count": len(reader.pages)},
             )
-        return ExtractedDocument(
-            pages,
-            {"extractor": "pypdf", "page_count": len(reader.pages)},
+        ocr_pages = self._ocr_image_pdf(reader)
+        if ocr_pages:
+            return ExtractedDocument(
+                ocr_pages,
+                {"extractor": "tesseract", "page_count": len(reader.pages)},
+            )
+        raise ValidationFailure(
+            "PDF contains no extractable text; OCR is required",
+            code="pdf_ocr_required",
         )
+
+    @classmethod
+    def _ocr_image_pdf(cls, reader: PdfReader) -> list[ExtractedPage]:
+        """Read an image-only PDF with the local Tesseract binary.
+
+        Returns [] when Tesseract is unavailable or recognises no words, so
+        the caller keeps raising ``pdf_ocr_required`` for files that really
+        carry no readable text.
+        """
+        if shutil.which("tesseract") is None:
+            logger.warning("pdf_ocr_unavailable", extra={"reason": "tesseract binary not found"})
+            return []
+        if len(reader.pages) > OCR_MAX_PAGES:
+            raise ValidationFailure(
+                "This scanned PDF has more pages than the AI service can read",
+                code="source_too_many_pages",
+            )
+        pages: list[ExtractedPage] = []
+        for index, page in enumerate(reader.pages, start=1):
+            try:
+                images = cls._page_images(page)
+            except Exception:
+                logger.warning("pdf_ocr_page_images_failed", extra={"page": index}, exc_info=True)
+                continue
+            parts = [text for image in images if (text := cls._ocr_image(image))]
+            if parts:
+                pages.append(ExtractedPage(index, "\n\n".join(parts)))
+        return pages
+
+    @staticmethod
+    def _page_images(page: object) -> list[Image.Image]:
+        """Decode the page's raster images, largest first, skipping icons."""
+        decoded: list[Image.Image] = []
+        for embedded in page.images:  # type: ignore[attr-defined]
+            try:
+                with Image.open(io.BytesIO(embedded.data)) as raw:
+                    raw.load()
+                    image = raw.convert("RGB")
+            except Exception:
+                continue
+            if min(image.size) < OCR_MIN_IMAGE_EDGE:
+                continue
+            decoded.append(image)
+        decoded.sort(key=lambda image: image.size[0] * image.size[1], reverse=True)
+        return decoded[:OCR_MAX_IMAGES_PER_PAGE]
+
+    @staticmethod
+    def _ocr_image(image: Image.Image) -> str:
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        data = buffer.getvalue()
+        # Fall back to English alone when the Arabic language pack is absent
+        # (a dev machine, not the production image): a missing pack exits
+        # non-zero instead of returning text.
+        for languages in (OCR_LANGUAGES, "eng"):
+            try:
+                result = subprocess.run(
+                    ["tesseract", "stdin", "stdout", "-l", languages, "--psm", "3"],
+                    input=data,
+                    capture_output=True,
+                    timeout=OCR_PAGE_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                logger.warning("pdf_ocr_failed", extra={"languages": languages}, exc_info=True)
+                return ""
+            if result.returncode == 0:
+                return result.stdout.decode("utf-8", errors="replace").replace("\x00", "").strip()
+            if languages == "eng":
+                logger.warning(
+                    "pdf_ocr_failed",
+                    extra={
+                        "languages": languages,
+                        "stderr": result.stderr[:200].decode("utf-8", errors="replace"),
+                    },
+                )
+        return ""
 
     def _extract_docx(self, content: bytes) -> ExtractedDocument:
         try:
