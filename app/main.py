@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -17,10 +18,13 @@ from starlette.responses import Response
 from app.api.router import api_router
 from app.api.v1 import lab
 from app.application.standalone import BaraqAIApplication
+from app.core.body_limit import MaxRequestBodyMiddleware
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging, get_logger
 from app.core.redis import get_redis
+from app.core.sentry import SENTRY_OPTIONS
+from app.db.session import dispose_engine
 from app.lab.jobs import LocalJobManager
 from app.lab.providers import build_lab_provider
 from app.lab.storage import LabStorage
@@ -37,7 +41,7 @@ if settings.sentry_dsn:
         release=settings.app_version,
         integrations=[FastApiIntegration()],
         traces_sample_rate=0.1,
-        send_default_pii=False,
+        **SENTRY_OPTIONS,
     )
 
 
@@ -63,6 +67,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
     if settings.baraq_runtime_mode == "service":
         await get_redis().aclose()
+    # RC2: the AsyncEngine's connection pool was never explicitly disposed
+    # on shutdown -- harmless for a long-running API process that never
+    # restarts mid-life, but left pooled connections to be cleaned up only
+    # by the OS reaping the process's sockets rather than a clean asyncpg
+    # close. dispose_engine() is idempotent and safe even if no engine was
+    # ever created (e.g. a health-check-only process).
+    await dispose_engine()
     logger.info("service_stopped")
 
 
@@ -97,6 +108,11 @@ if settings.cors_origins:
             "X-Baraq-Signature",
         ],
     )
+# Added last so it becomes the outermost user-level layer (Starlette wraps
+# most-recently-added middleware around everything else) -- a request this
+# large is rejected before TrustedHost/CORS/routing/HMAC verification ever
+# touch it, not just before the route handler.
+app.add_middleware(MaxRequestBodyMiddleware, max_bytes=settings.max_request_body_bytes)
 
 
 @app.middleware("http")
@@ -168,6 +184,22 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> ORJSONRes
             ),
         ).model_dump(mode="json"),
     )
+
+
+if settings.prometheus_enabled:
+    # Bare top-level path (Prometheus's own scrape-config convention), not
+    # under `public_api_prefix` -- this is not part of the Django-gateway
+    # API contract (see tests/contract/test_django_gateway_contract.py).
+    #
+    # Safe to leave unauthenticated: this service is never bound to the
+    # public gateway at all -- `ai-api` sits only on the private Docker
+    # network (see root compose.yaml / Caddyfile), which has no route for
+    # any `ai.*` host. A Prometheus server must live on that same private
+    # network to scrape this; nothing external can ever reach this path.
+    # If that network topology ever changes, this must move behind auth.
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics() -> Response:
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 if settings.baraq_runtime_mode == "lab":

@@ -9,7 +9,14 @@ from pydantic import BaseModel, ValidationError
 
 from app.core.errors import ProviderError, ValidationFailure
 from app.models.enums import Provider, ProviderAccount
-from app.providers.base import LLMProvider, ProviderResult, ProviderUsage, TranscriptionResult
+from app.providers.base import (
+    BilledOutputValidationFailure,
+    EmbeddingResult,
+    LLMProvider,
+    ProviderResult,
+    ProviderUsage,
+    TranscriptionResult,
+)
 from app.services.cost import get_cost_calculator
 from app.utils.json_schema import to_openai_strict_schema
 
@@ -88,22 +95,48 @@ class OpenAIProvider(LLMProvider):
             request["reasoning"] = {"effort": reasoning_effort}
         try:
             response = await self.client.responses.create(**request)
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            retryable = status in {408, 409, 429, 500, 502, 503, 504} or status is None
+            code = getattr(exc, "code", None) or exc.__class__.__name__
+            raise ProviderError(
+                "OpenAI request failed",
+                code=str(code),
+                retryable=retryable,
+                details={"http_status": status},
+            ) from exc
+        usage = self._usage_from_response(response)
+        result = ProviderResult(
+            data={},
+            account=self.account,
+            model=model,
+            response_id=getattr(response, "id", None),
+            usage=usage,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            estimated_cost_usd=get_cost_calculator().token_cost(
+                model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_input_tokens,
+            ),
+            metadata={"status": getattr(response, "status", None)},
+        )
+        try:
             raw_text = response.output_text
             if not raw_text:
-                raise ProviderError(
-                    "OpenAI returned no output text",
-                    code="empty_provider_output",
-                    retryable=True,
-                )
+                raise BilledOutputValidationFailure("OpenAI returned no output text", result)
             parsed = json.loads(raw_text)
             validated = output_model.model_validate(parsed)
         except ValidationError as exc:
-            raise ValidationFailure(
+            raise BilledOutputValidationFailure(
                 "Structured output did not pass the domain schema",
+                result,
                 details={"errors": exc.errors(include_url=False)},
             ) from exc
         except json.JSONDecodeError as exc:
-            raise ValidationFailure("Provider output is not valid JSON") from exc
+            raise BilledOutputValidationFailure(
+                "Provider output is not valid JSON", result
+            ) from exc
         except ValidationFailure:
             raise
         except Exception as exc:  # SDK exceptions are normalized here.
@@ -117,23 +150,13 @@ class OpenAIProvider(LLMProvider):
                 details={"http_status": status},
             ) from exc
 
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        usage = self._usage_from_response(response)
-        cost = get_cost_calculator().token_cost(model, usage)
-        return ProviderResult(
-            data=validated.model_dump(mode="json"),
-            account=self.account,
-            model=model,
-            response_id=getattr(response, "id", None),
-            usage=usage,
-            latency_ms=latency_ms,
-            estimated_cost_usd=cost,
-            metadata={"status": getattr(response, "status", None)},
-        )
+        result.data = validated.model_dump(mode="json")
+        return result
 
-    async def embed(self, *, model: str, texts: list[str]) -> list[list[float]]:
+    async def embed(self, *, model: str, texts: list[str]) -> EmbeddingResult:
         if not texts:
-            return []
+            return EmbeddingResult(vectors=[], account=self.account, model=model)
+        started = time.perf_counter()
         try:
             response = await self.client.embeddings.create(model=model, input=texts)
         except Exception as exc:
@@ -144,7 +167,31 @@ class OpenAIProvider(LLMProvider):
                 retryable=status in {408, 409, 429, 500, 502, 503, 504} or status is None,
                 details={"http_status": status},
             ) from exc
-        return [item.embedding for item in response.data]
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        usage_obj = getattr(response, "usage", None)
+        input_tokens = int(getattr(usage_obj, "total_tokens", 0) or 0)
+        usage = ProviderUsage(input_tokens=input_tokens, total_tokens=input_tokens)
+        cost = get_cost_calculator().embedding_cost(model, input_tokens)
+        return EmbeddingResult(
+            vectors=[item.embedding for item in response.data],
+            account=self.account,
+            model=model,
+            usage=usage,
+            latency_ms=latency_ms,
+            estimated_cost_usd=cost,
+        )
+
+    @staticmethod
+    def _transcription_response_format(model: str) -> str:
+        # Only whisper-1 returns verbose_json (segments + duration). The
+        # gpt-4o transcribe family rejects it outright ("response_format
+        # 'verbose_json' is not compatible with model ... Use 'json' or
+        # 'text'"), and the diarize model's segmented format is diarized_json.
+        if model == "whisper-1":
+            return "verbose_json"
+        if model.endswith("-diarize"):
+            return "diarized_json"
+        return "json"
 
     async def transcribe(
         self,
@@ -161,7 +208,7 @@ class OpenAIProvider(LLMProvider):
         kwargs: dict[str, Any] = {
             "model": selected_model,
             "file": (filename, content),
-            "response_format": "verbose_json",
+            "response_format": self._transcription_response_format(selected_model),
         }
         if language:
             kwargs["language"] = language.split("-")[0]
@@ -185,12 +232,25 @@ class OpenAIProvider(LLMProvider):
             elif isinstance(item, dict):
                 segments.append(item)
         usage_obj = getattr(response, "usage", None)
+        # verbose_json exposes total audio length as `duration` (seconds); if a
+        # future response shape omits it, fall back to the last segment's end
+        # time rather than silently billing $0 for real audio minutes.
+        duration_seconds = float(getattr(response, "duration", 0.0) or 0.0)
+        if duration_seconds <= 0.0 and segments:
+            duration_seconds = float(segments[-1].get("end") or 0.0)
         usage = ProviderUsage(
             input_tokens=int(getattr(usage_obj, "input_tokens", 0) or 0),
             output_tokens=int(getattr(usage_obj, "output_tokens", 0) or 0),
             total_tokens=int(getattr(usage_obj, "total_tokens", 0) or 0),
+            audio_seconds=duration_seconds,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
+        cost = get_cost_calculator().transcription_cost(
+            selected_model,
+            seconds=duration_seconds,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+        )
         return TranscriptionResult(
             text=str(getattr(response, "text", "")),
             segments=segments,
@@ -199,7 +259,7 @@ class OpenAIProvider(LLMProvider):
             response_id=getattr(response, "id", None),
             usage=usage,
             latency_ms=latency_ms,
-            estimated_cost_usd=0.0,
+            estimated_cost_usd=cost,
         )
 
     async def moderate(self, *, model: str, inputs: list[str]) -> list[dict[str, Any]]:

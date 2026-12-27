@@ -16,7 +16,13 @@ from pydantic import BaseModel, ValidationError
 
 from app.core.errors import ProviderError, ValidationFailure
 from app.models.enums import Provider, ProviderAccount
-from app.providers.base import LLMProvider, ProviderResult, ProviderUsage, TranscriptionResult
+from app.providers.base import (
+    EmbeddingResult,
+    LLMProvider,
+    ProviderResult,
+    ProviderUsage,
+    TranscriptionResult,
+)
 
 # One deterministic, schema-valid success payload per task type. Kept in code
 # (not a file) because these are unit-test fixtures for code/contract safety,
@@ -43,10 +49,12 @@ MOCK_SUCCESS_PAYLOADS: dict[str, dict[str, Any]] = {
     },
     "kholasa_generate_summary": {
         "title": "ملخص تجريبي محاكى",
-        "executive_summary": "هذا ملخص تنفيذي مصطنع يفي بالحد الأدنى للطول المطلوب من مزود Mock.",
+        "executive_summary": (
+            "نقطة تجريبية أولى ونقطة تجريبية ثانية ضمن ملخص تنفيذي مصطنع."
+        ),
         "detailed_summary": (
-            "هذا ملخص تفصيلي مصطنع من مزود Mock يفي بالحد الأدنى للطول المطلوب "
-            "لاختبار مسار التحقق والاستشهاد دون استدعاء أي مزود حقيقي."
+            "يشرح المصدر نقطة تجريبية أولى ونقطة تجريبية ثانية بإيجاز ضمن "
+            "ملخص تنفيذي مصطنع."
         ),
         "key_points": ["نقطة تجريبية أولى", "نقطة تجريبية ثانية"],
         "important_terms": ["مصطلح تجريبي"],
@@ -54,8 +62,8 @@ MOCK_SUCCESS_PAYLOADS: dict[str, dict[str, Any]] = {
         "review_questions": ["سؤال مراجعة تجريبي؟"],
         "flashcards": [
             {
-                "front": "سؤال بطاقة تجريبية",
-                "back": "إجابة بطاقة تجريبية",
+                "front": "نقطة تجريبية أولى",
+                "back": "نقطة تجريبية ثانية",
                 "source_references": [1],
             }
         ],
@@ -82,13 +90,12 @@ MOCK_SUCCESS_PAYLOADS: dict[str, dict[str, Any]] = {
         "confidence_note": "استنتاج وصفي غير معايَر إحصائياً؛ لأغراض اختبار Mock فقط.",
     },
     "sada_transcribe_audio": {
-        "full_transcript": "هذا نص تفريغ خام تجريبي من مزود Mock.",
+        # Matches SadaCleanupResult, not the full SadaResult: full_transcript/
+        # segments/duration_seconds/language are owned by STT and assembled
+        # by SadaPipeline itself, never requested from the LLM.
         "cleaned_transcript": "هذا نص منظف تجريبي من مزود Mock.",
-        "segments": [],
         "detected_topics": ["موضوع تجريبي"],
         "important_terms": ["مصطلح تجريبي"],
-        "duration_seconds": 5.0,
-        "language": "ar",
         "warnings": [],
     },
     "khota_generate_plan": {
@@ -146,9 +153,15 @@ class MockProvider(LLMProvider):
             metadata={"simulated": True, "provider_mode": "mock"},
         )
 
-    async def embed(self, *, model: str, texts: list[str]) -> list[list[float]]:
-        del model
-        return [[0.0] * 8 for _ in texts]
+    async def embed(self, *, model: str, texts: list[str]) -> EmbeddingResult:
+        return EmbeddingResult(
+            vectors=[[0.0] * 8 for _ in texts],
+            account=self.account,
+            model=model,
+            usage=ProviderUsage(),
+            latency_ms=0,
+            estimated_cost_usd=0.0,
+        )
 
     async def transcribe(
         self,

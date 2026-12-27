@@ -1,8 +1,11 @@
+from uuid import uuid4
+
 import pytest
 
 from app.core.errors import ConflictError
 from app.core.idempotency import build_idempotency_scope, stable_hash
 from app.models.ai_job import AIJob
+from app.schemas.jobs import JobCreateRequest, ModelPolicy, TraceContext
 from app.services.job_service import JobService
 
 
@@ -20,4 +23,23 @@ def test_same_client_job_id_with_different_payload_is_a_conflict() -> None:
     existing = AIJob(input_hash="first")
     with pytest.raises(ConflictError) as error:
         JobService._existing_idempotency_result(existing, "different")
+    assert error.value.code == "idempotency_conflict"
+
+
+def test_existing_job_rejects_changed_signed_source_snapshot() -> None:
+    existing = AIJob(
+        input_hash="same", project_id="p", source_ids=["1"], source_versions={"1": "a" * 64}
+    )
+    request = JobCreateRequest(
+        client_job_id="id",
+        task_type="fahes_generate_quiz",
+        project_id="p",
+        source_ids=["1"],
+        source_versions={"1": "b" * 64},
+        input={},
+        model_policy=ModelPolicy(tier="balanced", allow_fallback=True),
+        trace=TraceContext(request_id=uuid4()),
+    )
+    with pytest.raises(ConflictError) as error:
+        JobService._existing_idempotency_result(existing, "same", request)
     assert error.value.code == "idempotency_conflict"

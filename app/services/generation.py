@@ -12,9 +12,11 @@ from app.core.telemetry import AI_COST_USD, AI_PROVIDER_ATTEMPTS, AI_PROVIDER_LA
 from app.models.ai_job import AIJob, ProviderAttempt
 from app.models.enums import ProviderAttemptStatus
 from app.prompts.registry import PromptSpec
-from app.providers.base import ProviderResult
+from app.providers.base import BilledOutputValidationFailure, ProviderResult
 from app.providers.capabilities import Capability
 from app.providers.router import ProviderRouter
+from app.services.cost import estimate_tokens, get_cost_calculator
+from app.services.job_usage import JobUsage
 from app.services.provider_budget import ProviderBudgetService
 from app.services.routing_config import TaskRouting
 
@@ -24,6 +26,7 @@ class StructuredGenerationService:
         self.session = session
         self.router = router
         self.budget = ProviderBudgetService(session)
+        self.usage = JobUsage()
 
     async def generate(
         self,
@@ -41,13 +44,27 @@ class StructuredGenerationService:
             preferred_tier=job.model_tier,
         )
         last_error: Exception | None = None
+        budget_refused = False
         attempt_number = len(job.attempts)
         for candidate in candidates:
             if candidate.instance is None:
                 continue
-            if not await self.budget.has_budget(candidate.account_id):
-                continue
+            # Worst-case cost ceiling for one call to this candidate:
+            # max_output_tokens is a real, provider-enforced bound (the call
+            # cannot emit more), input is a char/4 estimate since exact input
+            # tokens aren't known before the call is made.
+            max_call_cost = get_cost_calculator().max_generation_cost(
+                candidate.model,
+                estimated_input_tokens=estimate_tokens(prompt.system_prompt + user_input),
+                max_output_tokens=candidate.max_output_tokens,
+            )
             for _ in range(max(1, self.router.settings.provider_max_retries + 1)):
+                reservation = await self.budget.reserve(candidate.account_id, max_call_cost, job.id)
+                if not reservation.granted:
+                    # Budget for this account is exhausted -- stop retrying it
+                    # and let the outer loop try the next fallback candidate.
+                    budget_refused = True
+                    break
                 attempt_number += 1
                 attempt = ProviderAttempt(
                     job_id=job.id,
@@ -59,6 +76,22 @@ class StructuredGenerationService:
                 )
                 self.session.add(attempt)
                 await self.session.flush()
+                # RC2 transaction-hygiene fix: commit the STARTED attempt row
+                # now, before the external provider call below, instead of
+                # only in the `finally` block after it returns. Without this,
+                # the transaction flush() opened stayed open -- idle in
+                # transaction, from PostgreSQL's point of view -- for the
+                # full duration of the provider call, which can run for many
+                # seconds under `candidate.timeout_seconds`. This mirrors the
+                # pattern ProviderBudgetService.reserve/commit_actual/release
+                # already use (see app/services/provider_budget.py): a short
+                # transaction to record state, then the external I/O with
+                # nothing open, then another short transaction to persist the
+                # outcome. `attempt` remains fully usable after this commit --
+                # AsyncSessionLocal's factory sets expire_on_commit=False, so
+                # its attributes stay populated and further mutations below
+                # are simply picked up by the next flush/commit.
+                await self.session.commit()
                 started = time.perf_counter()
                 try:
                     async with asyncio.timeout(candidate.timeout_seconds):
@@ -83,7 +116,8 @@ class StructuredGenerationService:
                     attempt.output_tokens = result.usage.output_tokens
                     attempt.estimated_cost_usd = result.estimated_cost_usd
                     await self.router.circuit.record_success(candidate.account_id)
-                    await self.budget.record(result)
+                    await self.budget.commit_actual(reservation, result)
+                    self.usage.record(prompt.name, result)
                     account_label = candidate.account_id.value
                     AI_PROVIDER_ATTEMPTS.labels(account_label, candidate.model, "succeeded").inc()
                     AI_PROVIDER_LATENCY.labels(account_label, candidate.model).observe(
@@ -101,6 +135,19 @@ class StructuredGenerationService:
                     attempt.error_message = exc.message[:4000]
                     attempt.retryable = exc.retryable
                     attempt.latency_ms = elapsed_ms
+                    if isinstance(exc, BilledOutputValidationFailure):
+                        billed = exc.provider_result
+                        attempt.provider_response_id = billed.response_id
+                        attempt.input_tokens = billed.usage.input_tokens
+                        attempt.output_tokens = billed.usage.output_tokens
+                        attempt.estimated_cost_usd = billed.estimated_cost_usd
+                        await self.budget.commit_actual(reservation, billed)
+                        self.usage.record(prompt.name, billed, status="invalid_output")
+                        AI_COST_USD.labels(candidate.account_id.value, candidate.model).inc(
+                            billed.estimated_cost_usd
+                        )
+                    else:
+                        await self.budget.release(reservation)
                     await self.session.flush()
                     AI_PROVIDER_ATTEMPTS.labels(
                         candidate.account_id.value, candidate.model, "failed"
@@ -109,6 +156,12 @@ class StructuredGenerationService:
                     if exc.retryable and job.allow_fallback:
                         await self.router.circuit.record_failure(candidate.account_id)
                         continue
+                    if exc.code == "output_validation_failed" and job.allow_fallback:
+                        # Malformed or off-schema output (production 2026-09-25:
+                        # a model repeating itself until max_output_tokens) says
+                        # nothing about the account's health -- no circuit
+                        # penalty -- but the next candidate gets its turn.
+                        break
                     raise
                 except Exception as exc:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -117,6 +170,7 @@ class StructuredGenerationService:
                     attempt.error_message = str(exc)[:4000]
                     attempt.retryable = True
                     attempt.latency_ms = elapsed_ms
+                    await self.budget.release(reservation)
                     await self.session.flush()
                     await self.router.circuit.record_failure(candidate.account_id)
                     last_error = exc
@@ -127,6 +181,15 @@ class StructuredGenerationService:
                     await self.session.commit()
         if isinstance(last_error, AppError):
             raise last_error
+        if budget_refused and last_error is None:
+            # Nothing was even attempted: every account was out of budget. Say
+            # so, instead of reporting a provider outage that retrying would
+            # not fix.
+            raise ProviderError(
+                "The provider budget for this period is exhausted",
+                code="provider_budget_exhausted",
+                retryable=False,
+            )
         raise ProviderError(
             "All configured AI provider accounts failed",
             code="all_providers_failed",

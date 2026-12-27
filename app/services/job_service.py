@@ -1,18 +1,26 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.errors import ConflictError, NotFoundError, ValidationFailure
+from app.core.config import get_settings
+from app.core.errors import (
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+    RateLimitError,
+    ValidationFailure,
+)
 from app.core.idempotency import build_idempotency_scope, stable_hash
 from app.models.ai_job import AIJob, JobDispatchOutboxEvent
-from app.models.enums import Character, JobStatus, TaskType
+from app.models.enums import TASK_QUEUE, Character, JobStatus, TaskType
 from app.schemas.fahes import FahesRequest
 from app.schemas.jobs import JobCreateRequest
 from app.schemas.kholasa import KholasaRequest
@@ -44,6 +52,16 @@ class JobService:
         self.session = session
 
     @staticmethod
+    def ensure_character_enabled(task_type: TaskType, enabled_characters: list[str]) -> None:
+        """Refuse a task whose character this deployment does not expose."""
+        character = TASK_CHARACTER.get(task_type)
+        if character is None or character.value not in enabled_characters:
+            raise AuthorizationError(
+                "This character is not available in this release",
+                code="character_not_enabled",
+            )
+
+    @staticmethod
     def validate_payload(task_type: TaskType, payload: dict[str, Any]) -> dict[str, Any]:
         schema = TASK_SCHEMAS.get(task_type)
         if schema is None:
@@ -65,23 +83,83 @@ class JobService:
             ) from exc
 
     @staticmethod
+    def validate_source_contract(request: JobCreateRequest) -> None:
+        """The signed snapshot must cover both the wire scope and task input."""
+        if request.source_ids is None or request.source_versions is None:
+            raise ValidationFailure("Source snapshot is required", code="source_version_mismatch")
+        ids = request.source_ids
+        versions = request.source_versions
+        task_ids = [str(item) for item in request.input.get("source_ids") or []]
+        if request.task_type == TaskType.SADA_TRANSCRIBE_AUDIO:
+            task_ids = [str(request.input["source_id"])]
+        if (
+            len(ids) != len(set(ids))
+            or set(ids) != set(versions)
+            or not set(task_ids).issubset(set(ids))
+            or any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in versions.values())
+        ):
+            raise ValidationFailure(
+                "Source scope or version is invalid", code="source_version_mismatch"
+            )
+
+    @staticmethod
     async def freeze_source_versions(
-        *, user_id: str, task_type: TaskType, payload: dict[str, Any], backend: BackendClient
+        *,
+        user_id: str,
+        project_id: str | None,
+        task_type: TaskType,
+        payload: dict[str, Any],
+        backend: BackendClient,
+        expected_source_ids: list[str] | None = None,
+        expected_source_versions: dict[str, str] | None = None,
     ) -> dict[str, str]:
         """Freeze the exact Django manifest versions authorised for this job.
 
         Source ownership is checked by Django before a durable job is written;
         the worker later rejects a changed manifest rather than silently using
-        newer material with an old request.
+        newer material with an old request. Also the first point a source's
+        project is checked against the job's own project_id (blueprint
+        02_AI_PLATFORM.md §3.2) -- before any durable job row is even created.
         """
         source_ids = [str(item) for item in payload.get("source_ids") or []]
         if task_type == TaskType.SADA_TRANSCRIBE_AUDIO:
             source_ids = [str(payload["source_id"])]
+        if expected_source_ids is not None:
+            source_ids = expected_source_ids
+        if source_ids and project_id is None:
+            # Blueprint 02_AI_PLATFORM.md §3.2: "every task that depends on
+            # sources carries a project_id" -- user_id + source_ids alone is
+            # not a sufficient authorization scope.
+            raise ValidationFailure(
+                "A project_id is required for a request that uses sources",
+                code="project_id_required",
+            )
         versions: dict[str, str] = {}
         for source_id in sorted(set(source_ids)):
-            manifest = await backend.get_source_manifest(source_id=source_id, user_id=user_id)
+            manifest = await backend.get_source_manifest(
+                source_id=source_id, user_id=user_id, project_id=project_id
+            )
+            if expected_source_versions is not None and (
+                expected_source_versions.get(source_id) != manifest.content_sha256
+            ):
+                raise ValidationFailure(
+                    "Source version does not match the manifest", code="source_version_mismatch"
+                )
             versions[source_id] = manifest.content_sha256
         return versions
+
+    async def _ensure_below_active_job_cap(self, user_id: str) -> None:
+        cap = get_settings().max_active_jobs_per_user
+        active = await self.session.scalar(
+            select(func.count())
+            .select_from(AIJob)
+            .where(AIJob.user_id == user_id, AIJob.status.not_in(list(TERMINAL_JOB_STATES)))
+        )
+        if int(active or 0) >= cap:
+            raise RateLimitError(
+                "Too many AI jobs are already running for this account",
+                details={"code": "too_many_active_jobs", "max_active_jobs": cap},
+            )
 
     async def create_job(
         self, *, user_id: str, request: JobCreateRequest, source_versions: dict[str, str]
@@ -107,13 +185,17 @@ class JobService:
                     .with_for_update()
                 )
                 if existing:
-                    return self._existing_idempotency_result(existing, input_hash)
+                    return self._existing_idempotency_result(existing, input_hash, request)
 
+                await self._ensure_below_active_job_cap(user_id)
                 source_ids = list(payload.get("source_ids") or [])
                 if request.task_type == TaskType.SADA_TRANSCRIBE_AUDIO:
                     source_ids = [str(payload["source_id"])]
+                if request.source_ids is not None:
+                    source_ids = list(request.source_ids)
                 job = AIJob(
                     user_id=user_id,
+                    project_id=request.project_id,
                     backend_request_id=request.client_job_id,
                     request_id=str(request.trace.request_id),
                     task_type=request.task_type,
@@ -136,6 +218,7 @@ class JobService:
                         job_id=job.id,
                         event_type="process_ai_job",
                         request_id=str(request.trace.request_id),
+                        target_queue=TASK_QUEUE[request.task_type],
                     )
                 )
             await self.session.refresh(job)
@@ -153,7 +236,7 @@ class JobService:
             )
             if existing is None:
                 raise
-            return self._existing_idempotency_result(existing, input_hash)
+            return self._existing_idempotency_result(existing, input_hash, request)
 
     async def existing_idempotency_result(
         self, *, user_id: str, request: JobCreateRequest
@@ -176,26 +259,50 @@ class JobService:
             user_id=user_id,
             client_job_id=request.client_job_id,
         )
-        existing = await self.session.scalar(
-            select(AIJob)
-            .where(AIJob.idempotency_hash == idempotency_hash)
-            .options(selectinload(AIJob.output))
+        # Explicitly scoped so this read-only lookup doesn't leave an
+        # autobegun transaction open on the session: `create_job` right
+        # after this (when there's no existing job to return) opens its own
+        # `async with self.session.begin()`, which raises "A transaction is
+        # already begun on this Session" if this SELECT above left one
+        # dangling.
+        async with self.session.begin():
+            existing = await self.session.scalar(
+                select(AIJob)
+                .where(AIJob.idempotency_hash == idempotency_hash)
+                .options(selectinload(AIJob.output))
+            )
+        return (
+            self._existing_idempotency_result(existing, input_hash, request) if existing else None
         )
-        return self._existing_idempotency_result(existing, input_hash) if existing else None
 
     @staticmethod
-    def _existing_idempotency_result(existing: AIJob, input_hash: str) -> tuple[AIJob, bool]:
-        if existing.input_hash != input_hash:
+    def _existing_idempotency_result(
+        existing: AIJob, input_hash: str, request: JobCreateRequest | None = None
+    ) -> tuple[AIJob, bool]:
+        if existing.input_hash != input_hash or (
+            request is not None
+            and (
+                existing.project_id != request.project_id
+                or (request.source_ids is not None and request.source_ids != existing.source_ids)
+                or (
+                    request.source_versions is not None
+                    and request.source_versions != existing.source_versions
+                )
+            )
+        ):
             raise ConflictError(
                 "client_job_id was already used with a different request",
                 code="idempotency_conflict",
             )
         return existing, True
 
-    async def get_job_by_client_id(self, *, client_job_id: str) -> AIJob:
+    async def get_job_by_client_id(self, *, client_job_id: str, user_id: str) -> AIJob:
+        # backend_request_id is only unique per (user_id, backend_request_id) --
+        # see uq_ai_jobs_user_backend_request -- so user_id must always be part
+        # of this lookup or two tenants' jobs could collide on the same id.
         job = await self.session.scalar(
             select(AIJob)
-            .where(AIJob.backend_request_id == client_job_id)
+            .where(AIJob.backend_request_id == client_job_id, AIJob.user_id == user_id)
             .options(selectinload(AIJob.output), selectinload(AIJob.attempts))
         )
         if not job:
@@ -213,11 +320,11 @@ class JobService:
         )
         return list((await self.session.scalars(statement)).all())
 
-    async def cancel_job_by_client_id(self, *, client_job_id: str) -> AIJob:
+    async def cancel_job_by_client_id(self, *, client_job_id: str, user_id: str) -> AIJob:
         async with self.session.begin():
             job = await self.session.scalar(
                 select(AIJob)
-                .where(AIJob.backend_request_id == client_job_id)
+                .where(AIJob.backend_request_id == client_job_id, AIJob.user_id == user_id)
                 .options(selectinload(AIJob.output))
                 .with_for_update()
             )

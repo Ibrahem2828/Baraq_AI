@@ -80,15 +80,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DjangoJobCreateRequestV2"
-                  },
-                  {
-                    "$ref": "#/components/schemas/DjangoJobCreateRequest"
-                  }
-                ],
-                "title": "Payload"
+                "$ref": "#/components/schemas/DjangoJobCreateRequestV2"
               }
             }
           }
@@ -133,6 +125,15 @@
               "type": "string",
               "title": "Job Id"
             }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
           }
         ],
         "responses": {
@@ -174,6 +175,15 @@
             "schema": {
               "type": "string",
               "title": "Job Id"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
             }
           }
         ],
@@ -241,10 +251,106 @@
           }
         }
       }
+    },
+    "/api/ai/v1/users/{user_id}/data": {
+      "delete": {
+        "tags": [
+          "Django Gateway Data Deletion"
+        ],
+        "summary": "Delete User Data",
+        "description": "Baraq_MD_Blueprint 02_AI_PLATFORM.md §12: on-demand deletion of a\nuser's (optionally one project's) AI jobs, outputs, ingested source\ncontent and cached results -- signed and callable only by Django, the\nsame trust boundary as job creation. `user_id` is part of the signed\ncanonical query string like the job GET/cancel endpoints, so it cannot\nbe spoofed independently of the HMAC signature.",
+        "operationId": "delete_user_data_api_ai_v1_users__user_id__data_delete",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIEnvelope_DataDeletionResult_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "APIEnvelope_DataDeletionResult_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DataDeletionResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/APIError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Meta"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "APIEnvelope[DataDeletionResult]"
+      },
       "APIEnvelope_FeedbackView_": {
         "properties": {
           "success": {
@@ -579,6 +685,30 @@
         ],
         "title": "Citation"
       },
+      "DataDeletionResult": {
+        "properties": {
+          "jobs_deleted": {
+            "type": "integer",
+            "title": "Jobs Deleted"
+          },
+          "source_documents_deleted": {
+            "type": "integer",
+            "title": "Source Documents Deleted"
+          },
+          "cached_results_deleted": {
+            "type": "integer",
+            "title": "Cached Results Deleted"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "jobs_deleted",
+          "source_documents_deleted",
+          "cached_results_deleted"
+        ],
+        "title": "DataDeletionResult"
+      },
       "DjangoFeedbackCreate": {
         "properties": {
           "output_id": {
@@ -656,56 +786,6 @@
         "title": "DjangoFeedbackCreate",
         "description": "Django-authenticated feedback payload; Django supplies the authoritative user."
       },
-      "DjangoJobCreateRequest": {
-        "properties": {
-          "client_job_id": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Client Job Id"
-          },
-          "user_id": {
-            "type": "string",
-            "maxLength": 64,
-            "minLength": 1,
-            "title": "User Id"
-          },
-          "task_type": {
-            "$ref": "#/components/schemas/TaskType"
-          },
-          "input": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Input"
-          },
-          "model_tier": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "fast",
-                  "balanced",
-                  "high_quality"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model Tier"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "client_job_id",
-          "user_id",
-          "task_type",
-          "input"
-        ],
-        "title": "DjangoJobCreateRequest",
-        "description": "Deprecated V1 compatibility adapter; V2 is the only primary contract."
-      },
       "DjangoJobCreateRequestV2": {
         "properties": {
           "contract_version": {
@@ -724,8 +804,28 @@
             "minLength": 1,
             "title": "User Id"
           },
+          "project_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Project Id"
+          },
           "task_type": {
             "$ref": "#/components/schemas/TaskType"
+          },
+          "source_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Source Ids"
+          },
+          "source_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Source Versions"
           },
           "input": {
             "additionalProperties": true,
@@ -735,7 +835,7 @@
           "model_policy": {
             "$ref": "#/components/schemas/ModelPolicy"
           },
-          "trace": {
+          "trace_context": {
             "$ref": "#/components/schemas/TraceContext"
           }
         },
@@ -745,13 +845,14 @@
           "contract_version",
           "client_job_id",
           "user_id",
+          "project_id",
           "task_type",
           "input",
           "model_policy",
-          "trace"
+          "trace_context"
         ],
         "title": "DjangoJobCreateRequestV2",
-        "description": "The strict, versioned Django -> AI job contract."
+        "description": "The strict, versioned Django -> AI job contract.\n\nWire shape is Baraq_MD_Blueprint/01_BACKEND.md §5.2 and\n02_AI_PLATFORM.md §5.2's documented payload, verbatim: project_id,\nsource_ids and source_versions travel at the top level, and the trace\nenvelope is keyed \"trace_context\" on the wire (kept as `.trace`\ninternally via the alias below, since that name is used pervasively\nthroughout this service)."
       },
       "FeedbackIssue": {
         "type": "string",

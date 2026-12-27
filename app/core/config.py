@@ -12,6 +12,11 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
+KNOWN_CHARACTERS = ("fahes", "khota", "rasheed", "kholasa", "sada")
+
+MIN_HMAC_SECRET_LENGTH = 32
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
@@ -35,14 +40,41 @@ class Settings(BaseSettings):
         default_factory=lambda: ["localhost", "127.0.0.1"]
     )
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Which characters this deployment accepts jobs for. Defaults to all of
+    # them so shipping the flag changes nothing; a release that exposes only a
+    # subset (e.g. "rasheed,fahes,khota") sets ENABLED_CHARACTERS and every
+    # other task type is refused at the API with `character_not_enabled`.
+    enabled_characters: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(KNOWN_CHARACTERS)
+    )
 
     database_url: str = "postgresql+asyncpg://baraq_ai:change_me@localhost:5432/baraq_ai"
     database_sync_url: str = "postgresql+psycopg://baraq_ai:change_me@localhost:5432/baraq_ai"
+    # Unchanged from the values create_async_engine() previously had
+    # hardcoded in app/db/session.py -- made configurable (RC2) so the API
+    # process and a Celery worker process, which have very different
+    # concurrency shapes (uvicorn serving many requests vs. a worker running
+    # at --concurrency=1), can each be tuned without a code change. The
+    # defaults below reproduce exactly what was already shipped; nothing
+    # about production sizing changes unless these are explicitly overridden.
+    db_pool_size: int = 10
+    db_pool_max_overflow: int = 20
+    db_pool_recycle_seconds: int = 1800
+    # Previously unset (SQLAlchemy's own default, 30s, applied implicitly).
+    # Made explicit and configurable: a pool_timeout must be finite so a
+    # connection-pool exhaustion event surfaces as a clear, bounded
+    # TimeoutError rather than a request/task hanging indefinitely.
+    db_pool_timeout_seconds: int = 30
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str = "redis://localhost:6379/2"
 
     baraq_backend_base_url: str = "https://api.barraq.xn--mgbaab0cxheq.tech"
+    # Production normally requires HTTPS.  A deployment may opt in to an
+    # HTTP callback only for the private Docker service hostname below.
+    # This keeps public/internet HTTP impossible while allowing the AI
+    # worker to reach Django without traversing Caddy.
+    baraq_backend_allow_insecure_http: bool = False
     # Django is the only public-facing identity and authorization authority.
     # JWT/JWKS settings were removed from the AI production request path in Phase 1.
     baraq_service_id: str = "baraq-ai-service"
@@ -59,6 +91,29 @@ class Settings(BaseSettings):
     baraq_service_hmac_secret: SecretStr = SecretStr("")
     baraq_callback_timeout_seconds: int = 15
     baraq_http_timeout_seconds: int = 30
+    # No Celery `task_time_limit`/`task_soft_time_limit` was previously
+    # configured, so a hung task (blocked provider call, stuck I/O) could
+    # occupy a worker slot indefinitely. `job_stale_after_seconds` below
+    # already treats a job as stuck at 900s at the business layer, so the
+    # hard limit mirrors that threshold and the soft limit gives the task a
+    # window to raise/cleanup before the hard kill.
+    celery_task_soft_time_limit_seconds: int = Field(default=600, ge=1, le=3600)
+    celery_task_time_limit_seconds: int = Field(default=900, ge=1, le=3600)
+    # The limit above hard-kills a worker process via SIGKILL -- which skips
+    # every `except` clause in app/services/job_processor.py, so no cleanup
+    # runs and any ProviderBudgetService reservation granted so far is only
+    # recovered via job_recovery's BudgetReservationHold sweep, not by this
+    # task's own code. It mirrors job_stale_after_seconds correctly for every
+    # task type except Sada: `max_audio_seconds` (below) allows a 2-hour
+    # recording, chunked into sequential provider calls plus a merge/cleanup
+    # pass, which routinely exceeds 900s of wall-clock *total* even though no
+    # single step is stuck (job_stale_after_seconds is not at risk here --
+    # _update_progress commits after every chunk). A separate, much longer
+    # limit for the ai_audio queue specifically (applied per-dispatch in
+    # app/workers/tasks.py, since all task types share one Celery task name)
+    # is the fix, not raising the limit above for everything.
+    celery_audio_task_soft_time_limit_seconds: int = Field(default=9000, ge=1, le=14400)
+    celery_audio_task_time_limit_seconds: int = Field(default=10800, ge=1, le=14400)
     outbox_dispatch_batch_size: int = Field(default=20, ge=1, le=200)
     outbox_lock_timeout_seconds: int = Field(default=120, ge=10, le=3600)
     outbox_retry_max_seconds: int = Field(default=300, ge=1, le=3600)
@@ -78,8 +133,10 @@ class Settings(BaseSettings):
     openai_secondary_monthly_budget_usd: float = 50.0
 
     openai_model_high_quality: str = "gpt-5.1"
-    openai_model_balanced: str = "gpt-5-mini"
-    openai_model_fast: str = "gpt-5-nano"
+    # OpenAI withdrew gpt-5-mini and gpt-5-nano; on 2026-12-23 every task
+    # routed to the balanced tier failed with a 404 deprecation error.
+    openai_model_balanced: str = "gpt-5.4-mini"
+    openai_model_fast: str = "gpt-5.4-nano"
     openai_embedding_model: str = "text-embedding-3-small"
     # gpt-4o-mini-transcribe is half the cost of gpt-4o-transcribe ($0.003 vs
     # $0.006/minute) with comparable quality for clear classroom audio; Sada
@@ -126,9 +183,36 @@ class Settings(BaseSettings):
     max_audio_file_bytes: int = 200 * 1024 * 1024
     max_audio_seconds: int = 7200
     max_request_text_chars: int = 100000
+    # Blueprint 02_AI_PLATFORM.md §3.1 (Layer 0 Trust Gate): every inbound
+    # request body must be checked against a size limit before any AI
+    # processing -- source/audio *content* never travels this path (the
+    # service pulls that itself from Django), so this bounds the JSON job
+    # envelope only, independent of whatever a reverse proxy in front of
+    # this service may or may not enforce.
+    max_request_body_bytes: int = 1 * 1024 * 1024
+    # Blueprint 02_AI_PLATFORM.md §8.2/§8.3: chunk a long recording into
+    # ~10-minute pieces cut near a silence boundary, with a small overlap so
+    # a word right at the cut isn't lost. Audio at or under
+    # sada_chunk_threshold_seconds is transcribed as a single call (today's
+    # existing, unchanged, well-tested path) -- chunking only kicks in once
+    # a recording is meaningfully longer than one target chunk.
+    sada_chunk_target_seconds: int = 600
+    sada_chunk_threshold_seconds: int = 900
+    sada_chunk_overlap_seconds: int = 5
+    sada_chunk_silence_search_window_seconds: int = 30
+    sada_chunk_min_silence_len_ms: int = 700
+    sada_chunk_silence_thresh_dbfs: int = -40
+    sada_max_concurrent_chunks: int = 3
     ai_requests_per_minute: int = 20
+    # Jobs one user may have queued or running at once. A second line of
+    # defence behind Django's monthly plan limits: a client bug or a script
+    # cannot fan one account out into hundreds of paid generations.
+    max_active_jobs_per_user: int = Field(default=10, ge=1, le=200)
     job_retention_days: int = 180
     raw_content_retention_days: int = 30
+    training_candidate_retention_days: int = 365
+    job_stale_after_seconds: int = 900
+    job_max_recoveries: int = 2
     training_consent_required: bool = True
 
     sentry_dsn: str | None = None
@@ -153,7 +237,18 @@ class Settings(BaseSettings):
     pricing_config_path: Path = BASE_DIR / "config" / "pricing.yaml"
     prompts_path: Path = BASE_DIR / "app" / "prompts" / "templates"
 
-    @field_validator("allowed_hosts", "cors_origins", mode="before")
+    @field_validator("enabled_characters")
+    @classmethod
+    def validate_enabled_characters(cls, value: list[str]) -> list[str]:
+        normalized = [item.strip().lower() for item in value if item.strip()]
+        unknown = sorted(set(normalized) - set(KNOWN_CHARACTERS))
+        if unknown:
+            raise ValueError(f"ENABLED_CHARACTERS has unknown characters: {', '.join(unknown)}")
+        if not normalized:
+            raise ValueError("ENABLED_CHARACTERS must enable at least one character")
+        return sorted(set(normalized), key=normalized.index)
+
+    @field_validator("allowed_hosts", "cors_origins", "enabled_characters", mode="before")
     @classmethod
     def parse_csv(cls, value: object) -> object:
         if isinstance(value, str):
@@ -190,24 +285,70 @@ class Settings(BaseSettings):
             raise ValueError("DEBUG must be false in production")
         if self.provider_mode != "live":
             raise ValueError("PROVIDER_MODE must be 'live' in production")
+        # Every connection setting must be written down in the production
+        # environment. A default (localhost, change_me, a public hostname)
+        # would otherwise start the service half-configured and only fail on
+        # the first request that reaches the missing piece.
+        unset = [
+            name.upper()
+            for name in (
+                "database_url",
+                "database_sync_url",
+                "redis_url",
+                "celery_broker_url",
+                "celery_result_backend",
+                "baraq_backend_base_url",
+                "allowed_hosts",
+                "baraq_hmac_keys_json",
+                "baraq_hmac_current_key_id",
+            )
+            if name not in self.model_fields_set
+        ]
+        if unset:
+            raise ValueError(f"Required in production but not set: {', '.join(unset)}")
         keys = self.hmac_keyring
         if self.baraq_hmac_current_key_id not in keys or any(
             value in {"", "change-me", "local-development-key-not-for-production"}
             for value in keys.values()
         ):
             raise ValueError("BARAQ_HMAC_KEYS_JSON must contain non-placeholder production keys")
+        if any(len(value) < MIN_HMAC_SECRET_LENGTH for value in keys.values()):
+            raise ValueError(
+                f"Every BARAQ_HMAC_KEYS_JSON secret must be at least {MIN_HMAC_SECRET_LENGTH} "
+                "characters"
+            )
         if not self.openai_primary_api_key.get_secret_value():
             raise ValueError("OPENAI_PRIMARY_API_KEY is required in production")
-        if not self.baraq_backend_base_url.startswith("https://"):
-            raise ValueError("BARAQ_BACKEND_BASE_URL must use HTTPS in production")
+        parsed_backend_url = urlparse(self.baraq_backend_base_url)
+        allows_private_backend_http = (
+            self.baraq_backend_allow_insecure_http
+            and parsed_backend_url.scheme == "http"
+            and parsed_backend_url.hostname == "backend"
+        )
+        if parsed_backend_url.scheme != "https" and not allows_private_backend_http:
+            raise ValueError(
+                "BARAQ_BACKEND_BASE_URL must use HTTPS in production unless it is the "
+                "explicitly enabled private Docker backend service"
+            )
         if "*" in self.allowed_hosts or not self.allowed_hosts:
             raise ValueError("ALLOWED_HOSTS must contain explicit production hosts")
-        parsed_database_url = urlparse(self.database_url)
-        if not parsed_database_url.hostname or any(
-            placeholder in self.database_url
-            for placeholder in ("change_me", "change-me", "local_development_only")
+        for name, url in (
+            ("DATABASE_URL", self.database_url),
+            ("DATABASE_SYNC_URL", self.database_sync_url),
         ):
-            raise ValueError("DATABASE_URL must not use a placeholder in production")
+            if not urlparse(url).hostname or any(
+                placeholder in url
+                for placeholder in ("change_me", "change-me", "local_development_only")
+            ):
+                raise ValueError(f"{name} must not use a placeholder in production")
+        for name, url in (
+            ("REDIS_URL", self.redis_url),
+            ("CELERY_BROKER_URL", self.celery_broker_url),
+            ("CELERY_RESULT_BACKEND", self.celery_result_backend),
+        ):
+            parsed = urlparse(url)
+            if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname:
+                raise ValueError(f"{name} must be a redis:// or rediss:// URL with a host")
 
     @property
     def hmac_keyring(self) -> dict[str, str]:

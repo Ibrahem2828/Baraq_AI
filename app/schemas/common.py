@@ -11,6 +11,25 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True, str_strip_whitespace=True)
 
 
+class BackendResponseModel(BaseModel):
+    """What Django answers us with. Unknown fields are ignored, not refused.
+
+    These models mirror a sibling service's responses, and that service adds
+    fields as it grows. Under ``extra="forbid"`` an additive, backward-
+    compatible change on its side becomes a total outage on ours: when Django
+    started reporting ``project_id`` in the learner context, every Khota job
+    died in validation, the learner was told "provider unavailable", and it
+    stayed broken from 2026-09-26 to 2026-12-23 because nothing here reads
+    the field anyway.
+
+    Strictness still belongs on what we *accept* from callers (StrictModel):
+    there an unexpected key is a client bug worth refusing. Here it is only a
+    field we have no use for yet.
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True, str_strip_whitespace=True)
+
+
 class APIError(StrictModel):
     code: str
     message: str

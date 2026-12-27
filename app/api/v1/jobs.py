@@ -11,7 +11,6 @@ from app.models.ai_job import AIJob
 from app.models.enums import TaskType
 from app.schemas.common import APIEnvelope, Citation
 from app.schemas.jobs import (
-    DjangoJobCreateRequest,
     DjangoJobCreateRequestV2,
     JobAccepted,
     JobOutputView,
@@ -19,6 +18,7 @@ from app.schemas.jobs import (
 )
 from app.services.backend_client import BackendClient
 from app.services.job_service import JobService
+from app.services.webhook_delivery import public_failure_message
 
 router = APIRouter(prefix="/jobs", tags=["Django Gateway Jobs"])
 logger = get_logger(__name__)
@@ -59,14 +59,17 @@ def to_job_view(job: AIJob) -> JobView:
         started_at=job.started_at,
         completed_at=job.completed_at,
         error_code=job.error_code,
-        error_message=job.error_message,
+        # The raw diagnostic (job.error_message) stays in the database: it can
+        # quote model output or source text. Callers get the same reviewed
+        # message the failure webhook sends.
+        error_message=public_failure_message(job.error_code) if job.error_code else None,
         output=output_view,
     )
 
 
 @router.post("", response_model=APIEnvelope[JobAccepted], status_code=status.HTTP_202_ACCEPTED)
 async def create_job(
-    payload: DjangoJobCreateRequestV2 | DjangoJobCreateRequest,
+    payload: DjangoJobCreateRequestV2,
     session: DbSession,
     _: DjangoService,
     redis: RedisClient,
@@ -85,11 +88,8 @@ async def create_job(
         # circuit-breaker safety nets that already gate every provider call;
         # a Redis outage must not take down job creation with it.
         logger.warning("ai_rate_limit_check_unavailable", user_id=payload.user_id)
-    request = (
-        payload.to_internal()
-        if isinstance(payload, DjangoJobCreateRequestV2)
-        else payload.to_internal(idempotency_key=idempotency_key)
-    )
+    request = payload.to_internal()
+    JobService.ensure_character_enabled(request.task_type, settings.enabled_characters)
     # The contract trace is the canonical request identity across FastAPI,
     # persistence, Celery, provider attempts and the result webhook.
     http_request.state.request_id = str(request.trace.request_id)
@@ -97,6 +97,7 @@ async def create_job(
     # before a job or outbox record can be created.
     normalized_input = JobService.validate_payload(request.task_type, request.input)
     request = request.model_copy(update={"input": normalized_input})
+    JobService.validate_source_contract(request)
     service = JobService(session)
     existing = await service.existing_idempotency_result(user_id=payload.user_id, request=request)
     if existing is not None:
@@ -106,9 +107,12 @@ async def create_job(
         try:
             source_versions = await JobService.freeze_source_versions(
                 user_id=payload.user_id,
+                project_id=request.project_id,
                 task_type=request.task_type,
                 payload=normalized_input,
                 backend=backend,
+                expected_source_ids=request.source_ids,
+                expected_source_versions=request.source_versions,
             )
         finally:
             await backend.aclose()
@@ -142,18 +146,20 @@ async def create_job(
 @router.get("/{job_id}", response_model=APIEnvelope[JobView])
 async def get_job(
     job_id: str,
+    user_id: str,
     session: DbSession,
     _: DjangoService,
 ) -> APIEnvelope[JobView]:
-    job = await JobService(session).get_job_by_client_id(client_job_id=job_id)
+    job = await JobService(session).get_job_by_client_id(client_job_id=job_id, user_id=user_id)
     return APIEnvelope(data=to_job_view(job))
 
 
 @router.post("/{job_id}/cancel", response_model=APIEnvelope[JobView])
 async def cancel_job(
     job_id: str,
+    user_id: str,
     session: DbSession,
     _: DjangoService,
 ) -> APIEnvelope[JobView]:
-    job = await JobService(session).cancel_job_by_client_id(client_job_id=job_id)
+    job = await JobService(session).cancel_job_by_client_id(client_job_id=job_id, user_id=user_id)
     return APIEnvelope(data=to_job_view(job))
